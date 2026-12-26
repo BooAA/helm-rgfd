@@ -217,6 +217,18 @@ class TestSession(Base):
         time.sleep(0.3)
         self.assertEqual(self.s.children(), [])
 
+    def test_display_limit_and_show_more(self):
+        self.s.rpc("(setq helm-rgfd-display-limit 2)")
+        snap = self.search("paint")
+        self.assertEqual(len(section(snap, "Content")), 2)
+        self.assertIn("3, 2 shown", headers(snap)[0])
+        self.s.key("ctrl+c")
+        self.s.key("plus")
+        time.sleep(0.5)
+        snap = self.s.snapshot()
+        self.assertEqual(len(section(snap, "Content")), 3)
+        self.assertNotIn("shown", headers(snap)[0])
+
     def test_quit_leaves_no_process(self):
         self.s.launch()
         time.sleep(0.5)
@@ -290,27 +302,61 @@ class TestBigTree(unittest.TestCase):
             time.sleep(0.3)
             self.assertEqual(s.children(), [])
 
-    def test_selection_kept_while_results_stream(self):
-        evals = [REQUIRE, "(setq helm-rgfd-refresh-interval 0.4"
-                 " helm-rgfd-rg-limit 3000 helm-rgfd-fd-limit 3000)"]
+    def test_display_equals_direct_search(self):
+        """What is displayed after many throttled refreshes is exactly what
+        rg and fd print: nothing lost, nothing duplicated."""
+        evals = [REQUIRE, "(setq helm-rgfd-refresh-interval 0.02)"]
+        with drive.Session(self.root, "helm-rgfd", evals=evals) as s:
+            s.launch()
+            time.sleep(0.5)
+            s.type("_12_", delay=0.02)
+            self.assertTrue(wait_for(lambda: s.children() == [], timeout=10))
+            time.sleep(0.5)
+            snap = s.snapshot()
+        out = subprocess.run(
+            ["rg", "--no-heading", "--line-number", "--null", "--color=never",
+             "--smart-case", "-e", "_12_", "--", "."],
+            cwd=self.root, capture_output=True, text=True).stdout
+        direct = []
+        for line in out.splitlines():
+            path, rest = line.split("\0", 1)
+            direct.append(path[2:] if path.startswith("./") else path)
+            direct[-1] += ":" + rest
+        fd_name = "fdfind" if shutil.which("fdfind") else "fd"
+        names = subprocess.run(
+            [fd_name, "--color=never", "--print0", "--type", "f", "--type", "l",
+             "--", "_12_"], cwd=self.root, capture_output=True,
+            text=True).stdout.split("\0")
+        names = [n[2:] if n.startswith("./") else n for n in names if n]
+        content = section(snap, "Content") or []
+        files = section(snap, "Files") or []
+        self.assertGreater(len(content), 10)
+        self.assertLess(len(content), 300)
+        self.assertEqual(len(content), len(set(content)))
+        self.assertEqual(sorted(content), sorted(direct))
+        self.assertEqual(sorted(files), sorted(names))
+
+    def test_selection_kept_across_refresh(self):
+        """A refresh that re-renders the sources keeps the selected
+        candidate (here the re-render of C-c + showing more results)."""
+        evals = [REQUIRE, "(setq helm-rgfd-display-limit 5)"]
         with drive.Session(self.root, "helm-rgfd", evals=evals) as s:
             s.launch()
             time.sleep(0.5)
             s.type("alpha", delay=0.02)
-            # Wait for the first results, then move the selection down.
-            self.assertTrue(wait_for(lambda: section(s.snapshot(), "Content"),
-                                     timeout=5))
+            self.assertTrue(wait_for(lambda: s.children() == [], timeout=10))
+            time.sleep(0.3)
+            self.assertEqual(len(section(s.snapshot(), "Content")), 5)
             s.key("ctrl+n")
             s.key("ctrl+n")
             s.key("ctrl+n")
-            time.sleep(0.05)
+            time.sleep(0.2)
             before = s.rpc("(format \"%S\" (helm-get-selection))")
-            n_before = len(section(s.snapshot(), "Content"))
-            wait_for(lambda: s.children() == [], timeout=10)
-            time.sleep(0.6)
+            s.key("ctrl+c")
+            s.key("plus")
+            time.sleep(0.5)
             after = s.rpc("(format \"%S\" (helm-get-selection))")
-            n_after = len(section(s.snapshot(), "Content"))
-            self.assertGreater(n_after, n_before, "no refresh happened in between")
+            self.assertGreater(len(section(s.snapshot(), "Content")), 5)
             self.assertEqual(before, after)
 
 

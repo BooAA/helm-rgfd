@@ -29,6 +29,31 @@ def _display_range():
     return range(int(lo), int(hi or lo) + 1)
 
 
+def _clean_stale_display(n):
+    """Remove the lock and socket of display N if they are ours and the
+    X server that created them is gone (e.g. after the harness was killed)."""
+    lock = "/tmp/.X%d-lock" % n
+    try:
+        if os.stat(lock).st_uid != os.getuid():
+            return
+        with open(lock) as f:
+            pid = int(f.read().strip())
+    except (OSError, ValueError):
+        return
+    try:
+        os.kill(pid, 0)
+        return                      # still running
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        return
+    for path in (lock, "/tmp/.X11-unix/X%d" % n):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
 class Session:
     """One Xvfb + Emacs session."""
 
@@ -52,6 +77,7 @@ class Session:
     # -- lifecycle ---------------------------------------------------------
     def _start_xvfb(self):
         for n in _display_range():
+            _clean_stale_display(n)
             if os.path.exists("/tmp/.X11-unix/X%d" % n) or \
                os.path.exists("/tmp/.X%d-lock" % n):
                 continue
@@ -165,6 +191,18 @@ class Session:
             if rest > 0:
                 time.sleep(rest)
 
+    def press(self, keysym, char, count, interval):
+        """Press KEYSYM COUNT times, INTERVAL seconds apart.
+        CHAR is the character Emacs sees (e.g. "\x0e" for ctrl+n); the
+        presses are recorded like typed characters for input lag."""
+        for _ in range(count):
+            t = time.time()
+            self.typed.append((t, char))
+            self._xdo("key", keysym)
+            rest = interval - (time.time() - t)
+            if rest > 0:
+                time.sleep(rest)
+
     # -- rpc ---------------------------------------------------------------
     def rpc(self, form, timeout=10):
         path = os.path.join(self.dir, "rpc-%d" % self.rpc_n)
@@ -193,6 +231,12 @@ class Session:
             raise RuntimeError("probe-dump failed: %r" % (res,))
         with open(path) as f:
             return json.load(f)
+
+    def cpu_seconds(self):
+        """User+system CPU seconds used by Emacs so far."""
+        with open("/proc/%d/stat" % self.emacs.pid) as f:
+            fields = f.read().rsplit(")", 1)[1].split()
+        return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
 
     def children(self):
         """Live child processes of Emacs as (pid, comm)."""

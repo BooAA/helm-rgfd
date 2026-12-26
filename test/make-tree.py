@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
 """Generate a large synthetic source tree for helm-rgfd performance tests.
 
-Usage: make-tree.py DEST [NFILES]
+Usage: make-tree.py DEST [NFILES] [--extras-only]
 
 The tree is a git work tree (only `.git' is created, nothing is committed)
 with a `.gitignore' that ignores `out/', plus some hidden files, so that the
 ignore/hidden behaviour of rg and fd can be checked on it.  Content is
 deterministic (fixed random seed).
+
+Besides the regular files it adds worst cases: `minified/' (one line of
+about 1 MB per file), `binary/' (files with NUL bytes) and `deep/' (a
+40 level deep directory chain).  With --extras-only, only those are
+(re)created in an existing tree.
 """
 
 import os
@@ -21,10 +26,34 @@ WORDS = ("alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo "
 EXTS = (".cc", ".h", ".py", ".js", ".el", ".txt", ".md", ".rs", ".go")
 
 
+def extras(dest, rnd):
+    mini = os.path.join(dest, "minified")
+    os.makedirs(mini, exist_ok=True)
+    for i in range(100):
+        words = [rnd.choice(WORDS) for _ in range(150000)]
+        with open(os.path.join(mini, "bundle_%03d.min.js" % i), "w") as f:
+            f.write(";".join(words) + "\n")
+    binary = os.path.join(dest, "binary")
+    os.makedirs(binary, exist_ok=True)
+    for i in range(100):
+        with open(os.path.join(binary, "blob_%03d.bin" % i), "wb") as f:
+            for _ in range(2000):
+                f.write(rnd.choice(WORDS).encode() + b"\0\x01\xff render ")
+    deep = os.path.join(dest, "deep", *["level%02d" % i for i in range(40)])
+    os.makedirs(deep, exist_ok=True)
+    for i in range(50):
+        with open(os.path.join(deep, "render_deep_%02d.txt" % i), "w") as f:
+            f.write("render deep %d\n" % i)
+
+
 def main():
     dest = sys.argv[1]
-    nfiles = int(sys.argv[2]) if len(sys.argv) > 2 else 220000
+    nfiles = int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2].isdigit() else 220000
     rnd = random.Random(1234)
+    if "--extras-only" in sys.argv:
+        extras(dest, rnd)
+        print("added extras under %s" % dest)
+        return
     os.makedirs(os.path.join(dest, ".git"), exist_ok=True)
     with open(os.path.join(dest, ".gitignore"), "w") as f:
         f.write("out/\n")
@@ -55,6 +84,7 @@ def main():
             f.write("ignoredtok_%d\n" % i)
         with open(os.path.join(dest, ".hiddendir", "hidden_%d.txt" % i), "w") as f:
             f.write("hiddentok_%d\n" % i)
+    extras(dest, rnd)
     print("generated %d files under %s" % (count + 100, dest))
 
 

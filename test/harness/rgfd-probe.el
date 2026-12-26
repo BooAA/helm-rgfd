@@ -33,12 +33,20 @@
 (defvar probe-commands nil "Reverse list of (TIME PHASE COMMAND EVENT).")
 (defvar probe-first-insert (make-hash-table :test 'equal)
   "Map (SOURCE-NAME . PATTERN) to time of first candidate insertion.")
+(defvar probe-gc-pauses nil "Reverse list of (TIME . SECONDS) per GC.")
+(defvar probe--gc-elapsed nil)
 (defvar probe-rpc-counter 0)
 (defvar probe-latency-timer nil)
 (defvar probe-rpc-timer nil)
 
 (defun probe--tick ()
   (push (float-time) probe-tick-times))
+
+(defun probe--post-gc ()
+  (let ((now gc-elapsed))
+    (when probe--gc-elapsed
+      (push (cons (float-time) (- now probe--gc-elapsed)) probe-gc-pauses))
+    (setq probe--gc-elapsed now)))
 
 (defun probe--pre-command ()
   (push (list (float-time) "pre" (probe--command-name this-command)
@@ -146,12 +154,14 @@ Implementations with their own insertion path call this."
       (insert (json-encode (list :ticks (vconcat (reverse probe-tick-times))
                    :commands (vconcat (mapcar #'vconcat (reverse probe-commands)))
                    :first-inserts (vconcat inserts)
+                   :gc-pauses (vconcat (mapcar (lambda (p) (vector (car p) (cdr p)))
+                                               (reverse probe-gc-pauses)))
                    :gcs gcs-done :gc-elapsed gc-elapsed)))))
   file)
 
 (defun probe-reset ()
   "Clear collected measurements."
-  (setq probe-tick-times nil probe-commands nil)
+  (setq probe-tick-times nil probe-commands nil probe-gc-pauses nil)
   (clrhash probe-first-insert)
   t)
 
@@ -165,6 +175,8 @@ Implementations with their own insertion path call this."
     (advice-add 'helm-insert-match :before #'probe--insert-match-advice))
   (with-eval-after-load 'helm-rgfd
     (advice-add 'helm-rgfd--refresh :after #'probe--rgfd-refresh-advice))
+  (setq probe--gc-elapsed gc-elapsed)
+  (add-hook 'post-gc-hook #'probe--post-gc)
   (add-hook 'pre-command-hook #'probe--pre-command)
   (add-hook 'post-command-hook #'probe--post-command)
   (setq probe-latency-timer (run-at-time 0 0.01 #'probe--tick))
