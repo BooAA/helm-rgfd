@@ -1,0 +1,5 @@
+*.elc
+__pycache__/
+*.pyc
+/helm-rgfd-autoloads.el
+/helm-rgfd-pkg.el
