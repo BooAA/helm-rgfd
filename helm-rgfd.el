@@ -425,7 +425,7 @@ byte column of the match, TEXT the line and SPANS a list of
                 (propertize (number-to-string line)
                             'face 'helm-rgfd-line-number)
                 ":" text)
-        (list (expand-file-name rel root) line col)))
+        (list (concat root rel) line col)))
 
 (defun helm-rgfd--parse-rg (record root &optional _pattern)
   "Parse one rg output RECORD for a search in ROOT.
@@ -480,7 +480,7 @@ Return a candidate (DISPLAY . FILE) with FILE absolute, or nil."
            (base (file-name-nondirectory rel)))
       (cons (concat (if dir (propertize dir 'face 'helm-rgfd-directory) "")
                     (helm-rgfd--highlight-literal base pattern))
-            (expand-file-name rel root)))))
+            (concat root rel)))))
 
 (defun helm-rgfd--parse (search record root)
   "Parse RECORD of SEARCH run in ROOT into a candidate, or return nil."
@@ -564,6 +564,9 @@ that PATTERN contains.  fd matches the base name."
           (helm-rgfd--limit (helm-rgfd--search-tool search)))
        (null (symbol-value (helm-rgfd--tool-extra-args
                             (helm-rgfd--tool (helm-rgfd--search-tool search)))))
+       ;; A ripgrep configuration file may change what matches.
+       (not (and (eq (helm-rgfd--search-tool search) 'rg)
+                 (getenv "RIPGREP_CONFIG_PATH")))
        (helm-rgfd--literal-p (helm-rgfd--search-pattern search))
        (helm-rgfd--literal-p pattern)
        (string-search (helm-rgfd--search-pattern search) pattern)))
@@ -599,6 +602,7 @@ If SEARCH is still running, set its status to STATUS (default
         (set-process-sentinel proc #'ignore)
         (delete-process proc))
       (when (processp err)
+        (set-process-filter err #'ignore)
         (delete-process err)))))
 
 (defun helm-rgfd--add-record (session search record)
@@ -662,7 +666,13 @@ Stop SEARCH when it reaches its limit."
                         ;; files even when it found matches.
                         (> (helm-rgfd--search-count search) 0))
                     'done
-                  'error))))
+                  'error))
+          (when (and (eq (helm-rgfd--search-status search) 'error)
+                     (helm-rgfd--session-active session))
+            ;; With no candidates helm shows no source header, so
+            ;; show the error (e.g. an invalid regexp) in the echo area.
+            (message "%s" (format "%s: %s" (helm-rgfd--search-tool search)
+                                  (helm-rgfd--status-string search))))))
       (setf (helm-rgfd--search-end-time search) (float-time)))
     (setf (helm-rgfd--session-dirty session) t)
     (helm-rgfd--schedule-refresh session)))
@@ -689,9 +699,12 @@ shown until the new one has results."
                         :buffer nil :noquery t
                         :coding 'utf-8-unix
                         :filter (lambda (_proc out)
-                                  (setf (helm-rgfd--search-error search)
-                                        (concat (helm-rgfd--search-error search)
-                                                out)))
+                                  ;; Only the first line is shown.
+                                  (let ((old (or (helm-rgfd--search-error search)
+                                                 "")))
+                                    (when (< (length old) 4096)
+                                      (setf (helm-rgfd--search-error search)
+                                            (concat old out)))))
                         :sentinel #'ignore))
                (proc (progn
                        (setf (helm-rgfd--search-stderr-process search) stderr)
@@ -741,7 +754,12 @@ shown until the new one has results."
                                    (helm-rgfd--narrow-search session old pattern))
                               (helm-rgfd--start-search
                                session name pattern old))))))
-           (helm-rgfd--session-tools session)))))
+           (helm-rgfd--session-tools session)))
+    ;; Narrowed or empty results produce no process output that would
+    ;; trigger a redisplay; make sure they get shown even if helm's own
+    ;; update is interrupted by input.
+    (when (helm-rgfd--all-finished-p session)
+      (helm-rgfd--schedule-refresh session))))
 
 (defun helm-rgfd--search-restartable-p (session)
   "Return non-nil if a search of SESSION was stopped before finishing."
@@ -871,12 +889,12 @@ Start new searches when the pattern changed."
   (not (cl-some (lambda (s) (eq (helm-rgfd--search-status s) 'running))
                 (helm-rgfd--all-searches session))))
 
-(defun helm-rgfd--schedule-refresh (session)
+(defun helm-rgfd--schedule-refresh (session &optional min-delay)
   "Arrange for the helm buffer of SESSION to show new results soon.
 The first results of a search, and the final results once all
 searches are finished, are shown after
 `helm-rgfd-first-refresh-delay'; others at most every
-`helm-rgfd-refresh-interval'."
+`helm-rgfd-refresh-interval'.  Wait at least MIN-DELAY seconds."
   (setf (helm-rgfd--session-dirty session) t)
   (when (helm-rgfd--session-active session)
     (let* ((now (float-time))
@@ -887,6 +905,7 @@ searches are finished, are shown after
                       helm-rgfd-first-refresh-delay
                     (max helm-rgfd-first-refresh-delay
                          (- (+ last helm-rgfd-refresh-interval) now))))
+           (delay (max delay (or min-delay 0)))
            (timer (helm-rgfd--session-timer session)))
       ;; Bring a pending refresh forward when first results arrive.
       (when (and timer (> (helm-rgfd--session-timer-time session)
@@ -942,23 +961,33 @@ current helm session that `helm-update' would update, in order."
                          (= (length old) (length new))
                          (cl-every #'eq old new)))))
 
+(defun helm-rgfd--own-session-p (session)
+  "Return non-nil if the current helm session is SESSION."
+  (and helm-alive-p
+       (equal helm-buffer helm-rgfd-buffer)
+       (get-buffer helm-buffer)
+       (eq session (assoc-default 'helm-rgfd-session
+                                  (car (buffer-local-value
+                                        'helm-sources (get-buffer helm-buffer)))))))
+
 (defun helm-rgfd--refresh (session)
   "Redisplay the results of SESSION, keeping the selected candidate."
+  (when (timerp (helm-rgfd--session-timer session))
+    (cancel-timer (helm-rgfd--session-timer session)))
   (setf (helm-rgfd--session-timer session) nil)
   (when (and (helm-rgfd--session-active session)
              (helm-rgfd--session-dirty session)
-             helm-alive-p
-             (equal helm-buffer helm-rgfd-buffer)
-             (get-buffer-window helm-buffer 'visible)
              (equal helm-pattern (helm-rgfd--session-pattern session)))
-    (if (or helm-in-persistent-action
+    (if (or (not (helm-rgfd--own-session-p session))
+            (not (get-buffer-window helm-buffer 'visible))
+            helm-in-persistent-action
             helm-suspend-update-flag
-            (helm-action-window))
+            (helm-action-window)
+            ;; Another minibuffer (nested command) is active.
+            (not (equal (helm-rgfd--minibuffer-input) helm-pattern)))
         ;; Try again later.
-        (helm-rgfd--schedule-refresh session)
-      ;; When the input is ahead of `helm-pattern' helm is about to
-      ;; update on its own.
-      (when (equal (helm-rgfd--minibuffer-input) helm-pattern)
+        (helm-rgfd--schedule-refresh session helm-rgfd-refresh-interval)
+      (progn
         (setf (helm-rgfd--session-dirty session) nil
               (helm-rgfd--session-last-refresh session) (float-time)
               (helm-rgfd--session-refreshed-pattern session)
@@ -1014,6 +1043,7 @@ Run from `post-command-hook' in the helm minibuffer."
 
 (defun helm-rgfd--goto-line-column (line column)
   "Move point to LINE and the 1-based byte COLUMN reported by rg."
+  (widen)
   (goto-char (point-min))
   (forward-line (1- line))
   (when (and column (> column 1))
@@ -1034,8 +1064,10 @@ Run from `post-command-hook' in the helm minibuffer."
 
 (defun helm-rgfd-rg-action-other-window (_candidate)
   "Go to the selected content matches in another window."
-  (dolist (cand (helm-marked-candidates))
-    (helm-rgfd--visit-match cand #'find-file-other-window)))
+  (let ((find #'find-file-other-window))
+    (dolist (cand (helm-marked-candidates))
+      (helm-rgfd--visit-match cand find)
+      (setq find #'find-file))))
 
 (defun helm-rgfd-fd-action (_candidate)
   "Open the selected files; the last one is shown."
@@ -1044,8 +1076,10 @@ Run from `post-command-hook' in the helm minibuffer."
 
 (defun helm-rgfd-fd-action-other-window (_candidate)
   "Open the selected files in another window."
-  (dolist (file (helm-marked-candidates))
-    (find-file-other-window file)))
+  (let ((find #'find-file-other-window))
+    (dolist (file (helm-marked-candidates))
+      (funcall find file)
+      (setq find #'find-file))))
 
 (defun helm-rgfd--preview-file (session file)
   "Show FILE in the selected window for a preview in SESSION."
@@ -1179,15 +1213,15 @@ the initial pattern."
       (when missing
         (message "Not found, skipped: %s"
                  (mapconcat #'symbol-name missing ", "))))
-    (helm-set-local-variable 'helm-input-idle-delay helm-rgfd-input-idle-delay)
+    (helm-set-local-variable 'helm-input-idle-delay helm-rgfd-input-idle-delay
+                             'helm-allow-mouse helm-rgfd-allow-mouse)
     (unwind-protect
         (minibuffer-with-setup-hook
             (lambda ()
               (add-hook 'post-command-hook
                         (lambda () (helm-rgfd--on-input session))
                         nil t))
-          (let ((default-directory root)
-                (helm-allow-mouse helm-rgfd-allow-mouse))
+          (let ((default-directory root))
             (helm :sources sources
                   :buffer helm-rgfd-buffer
                   :prompt (if hidden "rg/fd (all files): " "rg/fd: ")
@@ -1210,7 +1244,7 @@ called with a prefix argument ARG."
 (defun helm-rgfd-in-directory (directory &optional arg)
   "Run `helm-rgfd' searching DIRECTORY instead of the project root.
 With prefix argument ARG, include hidden and ignored files."
-  (interactive (list (read-directory-name "Search in directory: ")
+  (interactive (list (read-directory-name "Search in directory: " nil nil t)
                      current-prefix-arg))
   (helm-rgfd--run (file-name-as-directory (expand-file-name directory))
                   (and arg t)))

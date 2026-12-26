@@ -101,8 +101,10 @@ Implementations with their own insertion path call this."
                          (eval form t)
                        (error (list 'probe-error err)))))
         (delete-file file)
-        (with-temp-file (concat (file-name-sans-extension file) ".out")
-          (insert (json-encode result)))
+        (let ((out (concat (file-name-sans-extension file) ".out")))
+          (with-temp-file (concat out ".tmp")
+            (insert (json-encode result)))
+          (rename-file (concat out ".tmp") out t))
         (cl-incf probe-rpc-counter)))))
 
 (defun probe-helm-buffer-lines ()

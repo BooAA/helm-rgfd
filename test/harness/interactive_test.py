@@ -52,6 +52,22 @@ def wait_for(fn, timeout=10.0, interval=0.05):
     return fn()
 
 
+def settled(s, pattern, timeout=10):
+    """Wait until helm shows PATTERN, no search runs and no child is left."""
+    def done():
+        snap = s.snapshot()
+        if snap["pattern"] != pattern:
+            return None
+        if any("..." in h for h in headers(snap)) or s.children():
+            return None
+        return snap
+    if wait_for(done, timeout=timeout) is None:
+        return None
+    # Let the last refresh happen.
+    time.sleep(0.3)
+    return s.snapshot()
+
+
 def sections(snap):
     return drive.source_sections(snap["lines"])
 
@@ -293,8 +309,7 @@ class TestBigTree(unittest.TestCase):
                 self.assertLessEqual(len(kids), 2, kids)
                 for _, comm in kids:
                     self.assertIn(comm, ("rg", "fd", "fdfind"))
-            self.assertEqual(s.snapshot()["pattern"], "render frame wid")
-            self.assertTrue(wait_for(lambda: s.children() == [], timeout=10))
+            self.assertIsNotNone(settled(s, "render frame wid"))
             procs = [p for p in s.snapshot()["processes"]
                      if p[0].startswith("helm-rgfd")]
             self.assertEqual(procs, [])
@@ -310,9 +325,8 @@ class TestBigTree(unittest.TestCase):
             s.launch()
             time.sleep(0.5)
             s.type("_12_", delay=0.02)
-            self.assertTrue(wait_for(lambda: s.children() == [], timeout=10))
-            time.sleep(0.5)
-            snap = s.snapshot()
+            snap = settled(s, "_12_")
+            self.assertIsNotNone(snap)
         out = subprocess.run(
             ["rg", "--no-heading", "--line-number", "--null", "--color=never",
              "--smart-case", "-e", "_12_", "--", "."],
@@ -344,8 +358,7 @@ class TestBigTree(unittest.TestCase):
             s.launch()
             time.sleep(0.5)
             s.type("alpha", delay=0.02)
-            self.assertTrue(wait_for(lambda: s.children() == [], timeout=10))
-            time.sleep(0.3)
+            self.assertIsNotNone(settled(s, "alpha"))
             self.assertEqual(len(section(s.snapshot(), "Content")), 5)
             s.key("ctrl+n")
             s.key("ctrl+n")

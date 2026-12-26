@@ -69,9 +69,9 @@ VARIANTS = {
     "two-async-proto": v("proto-two-async", load=[os.path.join(
         INV, "proto-two-async")]),
     "consult-omni": v("consult-omni-project", load=[os.path.join(
-        BASE, "consult-omni-user.el")]),
+        BASE, "consult-omni-user")]),
     "consult-ripgrep": v("baseline-consult-ripgrep", load=[os.path.join(
-        BASE, "consult-ripgrep.el")]),
+        BASE, "consult-ripgrep")]),
 }
 
 MIN1 = "(setq helm-rgfd-min-input-length 1)"

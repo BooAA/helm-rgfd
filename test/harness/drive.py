@@ -121,9 +121,9 @@ class Session:
         for e in self.evals:
             args += ["--eval", e]
         args += ["--eval", "(probe-start)"]
-        self.emacs = subprocess.Popen(args, env=env, cwd=self.root,
-                                      stdout=open(os.path.join(self.tmp, "emacs.log"), "w"),
-                                      stderr=subprocess.STDOUT)
+        with open(os.path.join(self.tmp, "emacs.log"), "w") as log:
+            self.emacs = subprocess.Popen(args, env=env, cwd=self.root,
+                                          stdout=log, stderr=subprocess.STDOUT)
         ready = os.path.join(self.dir, "ready")
         for _ in range(400):
             if os.path.exists(ready):
