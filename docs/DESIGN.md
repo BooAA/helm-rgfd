@@ -106,91 +106,177 @@ The CPU profile of the GUI session agrees: 63% of the time inside
   unsupported. Tweaks (mouse off, undo off) still leave 60+ ms per burst in
   batch and do not fix ordering.
 - **(b) One process driver, plain sync sources for display.** **Chosen.**
-  `helm-rgfd` runs `rg` and `fd` itself. Their process filters only *parse*
-  lines into candidate strings in Lisp lists (no buffer insertion), and stop
-  (SIGKILL) a tool as soon as its cap is reached. The two helm sources are
+  helm-rgfd runs rg and fd itself. Their process filters only *parse* lines
+  into candidate strings in Lisp lists (no buffer insertion) and stop
+  (SIGKILL) a tool as soon as its cap is reached. The helm sources are
   ordinary sync sources (`:match-dynamic t`, `:volatile t`) whose candidate
-  functions just return those lists, so helm renders them the normal way —
-  erase and insert sequentially at the end of the buffer, the fast path — in
-  a fixed order (Content, then Files). A throttled timer asks helm to
-  re-render while results stream in. Navigation, marking, actions,
-  persistent action and follow mode are all stock helm behaviour.
-- **(c) Native module.** Only if Lisp parsing were the bottleneck. It is not:
-  see the measurements of the final implementation in section 3. Parsing is
-  bounded by the candidate caps (a few hundred lines per tool per search) and
-  the expensive work — walking the tree, reading files, matching — already
-  happens in the external processes.
+  functions return those lists, so helm renders them the normal way — erase
+  and insert sequentially at the end of the buffer, the fast path — in a
+  fixed order (Content, then Files). A throttled timer asks helm to
+  re-render while results stream in.
+- **(c) Native code** — either a dynamic module (B) or an external helper
+  binary (C) doing the reading, parsing and capping. Both were built as
+  prototypes and measured against (b): see section 3.2. Neither is faster in
+  any scenario, because once results are capped, parsing is a small part of
+  Emacs's work; the cost that remains — helm rendering the candidates — has
+  to happen in the Lisp thread whatever produces the strings.
 
-## 2. Design of the chosen approach
+## 2. Design
 
-### 2.1 Session and processes
+### 2.1 Tools and sessions
 
+- A *tool* (`helm-rgfd--tool`) describes one external search program: how
+  to find it, its arguments, its record separator, a parser from one output
+  record to a helm candidate, a narrowing function, its candidate limit, its
+  actions and persistent action. rg and fd are the two tools; each becomes
+  one helm source. `helm-rgfd-tools` chooses which are shown and in which
+  order. Another async source only needs another tool entry; the driver,
+  refresh and narrowing code are tool-agnostic.
 - `helm-rgfd` computes the root (`project-current` → `project-root`, else
   `default-directory`) and whether to include hidden and ignored files
-  (`C-u`). It builds a session object captured by both sources.
+  (`C-u`), and creates a session holding one search per tool.
+
+### 2.2 Processes
+
 - The candidate function of a source is called by helm on every update.
-  When it sees a pattern different from the one being searched, it stops
-  both tools and starts new ones for the new pattern. Process creation and
-  bookkeeping run with `inhibit-quit` bound, because helm computes candidates
-  inside `while-no-input`; an input event can therefore never leave a started
-  process unrecorded.
-- **Debounce:** the session sets helm's `helm-input-idle-delay` for its buffer
-  to `helm-rgfd-input-idle-delay`, so helm updates (and new searches) only
-  start once typing pauses.
+  When it sees a pattern different from the one being searched, it stops all
+  searches and starts new ones. Process creation and bookkeeping run with
+  `inhibit-quit` bound, because helm computes candidates inside
+  `while-no-input`; an input event can never leave a started process
+  unrecorded.
+- **Debounce:** `helm-input-idle-delay` is set for the session buffer to
+  `helm-rgfd-input-idle-delay` (0.1 s), so new searches start only when
+  typing pauses.
 - **Kill stale processes on each new input:** a buffer-local
   `post-command-hook` in the helm minibuffer stops the running tools as soon
-  as the minibuffer text no longer equals the searched pattern, before the
-  debounce expires. Old processes therefore never compete with the next
-  search for CPU, and their output is never parsed.
-- `rg` is always given an explicit path (`.`): without one, ripgrep searches
-  standard input when it is not a terminal, and an Emacs pipe is not.
-- Output: `rg --null --line-number --column --no-heading --color=always`
-  with every color except the match disabled; the NUL after the path makes
-  paths with colons unambiguous, and the ANSI match markers give exact match
-  highlighting without re-implementing rg's regex syntax in Emacs.
-  `--max-columns` (with preview) keeps minified one-line files from flooding
-  Emacs. `fd --print0` gives NUL separated names.
-- Each tool stops itself at its cap (`helm-rgfd-rg-limit`,
-  `helm-rgfd-fd-limit`); its status (running / done / limit / error) is shown
-  in the source header. stderr goes to a separate pipe so error messages (bad
-  regexp, ...) can be shown instead of being mixed into results.
-- Cleanup: the sources' `cleanup` functions and an `unwind-protect` around the
-  helm call stop all processes and timers when the session ends, however it
-  ends (action, `C-g`, error).
+  as the minibuffer text differs from the searched pattern, before the
+  debounce expires, so old processes never compete with the next search.
+- rg always gets an explicit path (`.`): without one it reads standard
+  input, which is an Emacs pipe. Output uses `--null` (paths with colons are
+  unambiguous), `--color=always` with only matches colored (exact match
+  highlighting without translating rg regexps), `--max-columns 300
+  --max-columns-preview` (minified one-line files cannot flood Emacs) and
+  `--line-buffered`. fd uses `--print0` and, when the fd binary accepts it
+  (checked once per program), `--max-buffer-time=0`: by default fd holds
+  results back for up to 100 ms to sort them, which delayed the Files source
+  by ~80 ms (section 3.1).
+- Processes are created with `process-adaptive-read-buffering` off; parsing
+  and rendering run with `gc-cons-threshold` raised to 64 MiB, which halves
+  the number of collections during a burst (section 3.1).
+- Each tool stops itself at its cap (`helm-rgfd-rg-limit` 300,
+  `helm-rgfd-fd-limit` 200). stderr goes to a separate pipe; errors (an
+  invalid regexp…) are shown in the echo area, as helm shows no header for
+  an empty source.
+- Cleanup: the sources' `cleanup` functions and an `unwind-protect` around
+  the helm call stop all processes and timers however the session ends.
 
-### 2.2 Display
+### 2.3 Display
 
-- Results stream: the first batch for a new pattern is rendered quickly
-  (`helm-rgfd-first-refresh-delay`), later batches at most every
-  `helm-rgfd-refresh-interval`, and once more when a tool finishes.
-- A refresh keeps the user's selection: if the selection is not the first
-  candidate, the same candidate is selected again after re-rendering.
-- Refreshes are skipped while the action menu is shown, during a persistent
-  action, while helm updates are suspended, or while the minibuffer text is
-  ahead of the searched pattern (helm will update anyway).
-- Until the first result for a new pattern arrives, the previous results stay
-  on screen (header marked as updating) instead of blanking the buffer, which
-  removes flicker while typing.
+- Results stream: the first results of a search and the final state are
+  shown after `helm-rgfd-first-refresh-delay` (10 ms), intermediate batches
+  at most every `helm-rgfd-refresh-interval` (150 ms).
+- **Display cap.** Rendering is the dominant per-refresh cost (section 3.3),
+  so at most `helm-rgfd-display-limit` (100) candidates per source are
+  rendered; more are collected (for narrowing and for `C-c +`, which shows
+  all of them).
+- A refresh renders through `helm-update` with the candidate lists passed
+  in, so helm cannot skip it because of pending input. When the rendered
+  lists did not change (only counts/states changed, e.g. more results beyond
+  the display cap), only the header overlays are updated.
+- A refresh keeps the selected candidate (found again by its real value).
+- Refreshes are deferred (at the refresh interval) while the action menu,
+  a persistent action, another minibuffer or another helm session is
+  active, and dropped when the input is ahead of the searched pattern.
+- Until the first result of a new pattern arrives, the previous results
+  stay on screen (header "updating…") instead of blanking the buffer.
+- `helm-allow-mouse` is off in the session by default
+  (`helm-rgfd-allow-mouse`): with it, helm builds a keymap per candidate.
 
-### 2.3 Actions
+### 2.4 Incremental narrowing
 
-- Files: open file (default), open in other window. Persistent action
-  (`C-j`) previews the file.
-- Content: go to file at line and column (default), other window. The column
-  rg reports is a byte offset; it is converted with `byte-to-position`, so
-  lines with non-ASCII text land on the right character. Persistent action
-  previews and highlights the line.
-- Marked candidates are honoured by the open actions.
+When the new pattern contains the previous one, both are printable ASCII
+without regexp operators, the previous search of a tool finished below its
+limit, and the tool has no extra arguments (nor, for rg, a ripgrep config
+file), the new results are computed from the previous ones in Emacs: same
+smart-case rule as rg/fd, match spans and the byte column recomputed, fd
+matching on the base name. rg results are not narrowed if a previous line
+was truncated by `--max-columns`. A property test checks that narrowed
+results are identical (including faces) to a fresh search.
 
-## 3. Measurements of the implementation
+### 2.5 Actions
 
-(Filled in from `test/harness/measure.py` runs; see section 4.)
+- Files: open (default), other window; `C-j` previews.
+- Content: go to file, line and column (rg's column is a byte offset,
+  converted with `byte-to-position`); other window; `C-j` previews and
+  highlights the line. Buffers opened only for a preview are killed at the
+  end of the session (`helm-rgfd-kill-preview-buffers`).
+
+## 3. Measurements
+
+Same setup as section 1.2: 220,100-file tree on tmpfs plus worst cases
+(`minified/`: 100 one-line files of ~1 MB; `binary/`; a 40-level `deep/`
+chain), `emacs -Q` 32.0.50 with private package copies, private Xvfb, real
+key events, all runs under a shared lock with the machine otherwise idle
+(< 15 % CPU busy checked before each batch). Metrics per run: lateness of a
+10 ms timer (p50/p95/max), input lag (key sent → command run) p95/max, time
+from the last key to the first fresh candidate of each source, GC count /
+total / longest pause, Emacs CPU seconds. Tables show medians of 3 runs per
+variant, variants interleaved (`test/harness/bench.py`).
+
+### 3.1 Tuning screen (before the display cap)
+
+Baseline "A" is the first committed version (no display cap, 300 + 200
+candidates rendered, mouse on). Each row adds one change.
+
+| variant | flood (`e`, 30 C-n during it): timer max / input p95 / max ms | GC n / total ms | typical (`render`): first Content / Files ms | names (`kilo_token`): first Files ms |
+|---|---|---|---|---|
+| A | 25.9 / 10.0 / 18.5 | 8 / 101 | 142 / 199 | 200 |
+| + rg `--line-buffered` | 30.8 / 10.2 / 11.0 | 9 / 103 | 142 / 205 | 193 |
+| + fd `--max-buffer-time=0` | 34.1 / 10.3 / 12.0 | 7 / 74 | **127 / 127** | **118** |
+| + no adaptive read buffering | 35.5 / 10.0 / 10.8 | 7 / 76 | 142 / 197 | 193 |
+| + `read-process-output-max` 1 MiB | 38.2 / 9.6 / 15.8 | 8 / 88 | 143 / 214 | 194 |
+| + GC headroom while parsing/rendering | **20.3** / 10.0 / 11.2 | **4 / 47** | 146 / 190 | 197 |
+| + mouse off | 27.9 / 10.6 / 14.5 | 7 / 84 | 146 / 187 | 203 |
+| + first refresh after 30 ms | 33.2 / 10.1 / 11.6 | 7 / 80 | 161 / 161 | 214 |
+| B: native module backend | 35.5 / 10.6 / 10.9 | 5 / 60 | 142 / 185 | 196 |
+| C: helper binary backend | 29.7 / 10.0 / 10.7 | 6 / 68 | 127 / 182 | 198 |
+
+Kept: fd `--max-buffer-time=0` (Files 40–80 ms sooner), GC headroom (half
+the collections), `--line-buffered` and no adaptive buffering (neutral here,
+they bound latency for sparse matches), mouse off (with the display cap).
+Dropped: 1 MiB reads (no gain, worse max), later first refresh (slower).
+B and C: no measurable gain in any of the five scenarios (also sparse,
+rapid typing): parsing ≤ 500 capped records is not where Emacs spends its
+time.
+
+### 3.2 Where Emacs time goes (flood `e`, version A)
+
+CPU profile of the whole session (byte-compiled, 1 ms samples): 69 %
+automatic GC, 11 % refresh (all of it `helm-update` → `helm-insert-match`,
+mostly `put-text-property`), 12 % redisplay, 4 % our process filter
+(parsing). Memory profile: rendering (`helm-insert-match`: insert,
+`put-text-property`, `add-text-properties`, per-line mouse keymaps) 40 %,
+our parsing 27 %, redisplay 12 %. Hence GC headroom and the display cap.
+
+### 3.3 Render cost versus candidates
+
+(`test/harness/render_cost.py`, median of 15 `helm-update` calls in a real
+session, GC excluded.) *Filled in from the final batch.*
+
+### 3.4 Final comparison
+
+*Filled in from the final batch.*
 
 ## 4. Reproducing
 
 ```sh
 python3 test/make-tree.py /tmp/helm-rgfd-tree 220000
-make test                     # unit tests, checkdoc, byte-compile
-make test-interactive         # needs Xvfb and xdotool
+make test                     # unit + property tests, checkdoc, byte-compile
+make test-interactive         # real helm sessions (needs Xvfb, xdotool)
 make bench TREE=/tmp/helm-rgfd-tree
+python3 test/harness/render_cost.py --root /tmp/helm-rgfd-tree
 ```
+
+Baselines (`test/harness/baselines/`) need consult, consult-omni and vertico
+on `RGFD_LOADPATH`; the B and C prototypes are built with the Makefiles in
+`test/investigation/backend-*`.

@@ -34,8 +34,8 @@
                            (and s (or (eq (helm-rgfd--search-status s) 'running)
                                       (process-live-p
                                        (helm-rgfd--search-process s)))))
-                         (list (helm-rgfd--session-rg session)
-                               (helm-rgfd--session-fd session))))
+                         (list (helm-rgfd--search-of session 'rg)
+                               (helm-rgfd--search-of session 'fd))))
       (accept-process-output nil 0.01))
     (when (>= (float-time) deadline)
       (helm-rgfd--session-stop session)
@@ -45,17 +45,13 @@
 (defun rgfd-equiv--run (which root pattern &optional hidden)
   "Run backend WHICH (`a' or `b') on ROOT for PATTERN."
   (rgfd-equiv--set-backend which)
-  (let ((session (helm-rgfd--session-create
-                  :root (file-name-as-directory (expand-file-name root))
-                  :hidden hidden
-                  :rg-program (helm-rgfd--rg-program)
-                  :fd-program (helm-rgfd--fd-program))))
+  (let ((session (helm-rgfd--make-session (file-name-as-directory (expand-file-name root)) hidden)))
     (unwind-protect
         (progn
           (helm-rgfd--set-pattern session pattern)
           (rgfd-equiv--wait session)
-          (list :rg (helm-rgfd--session-rg session)
-                :fd (helm-rgfd--session-fd session)))
+          (list :rg (helm-rgfd--search-of session 'rg)
+                :fd (helm-rgfd--search-of session 'fd)))
       (helm-rgfd--session-stop session))))
 
 (defun rgfd-equiv--sort-cands (cands)

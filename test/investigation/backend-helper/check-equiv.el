@@ -32,8 +32,8 @@
                            (and s (or (eq (helm-rgfd--search-status s) 'running)
                                       (process-live-p
                                        (helm-rgfd--search-process s)))))
-                         (list (helm-rgfd--session-rg session)
-                               (helm-rgfd--session-fd session))))
+                         (list (helm-rgfd--search-of session 'rg)
+                               (helm-rgfd--search-of session 'fd))))
       (accept-process-output nil 0.02))
     (when (>= (float-time) deadline)
       (helm-rgfd--session-stop session)
@@ -48,11 +48,7 @@
         (advice-add 'helm-rgfd--start-search :override #'rgfd-helper-backend--start-search)
       (advice-remove 'helm-rgfd--start-search #'rgfd-helper-backend--start-search))
     (unwind-protect
-        (let ((session (helm-rgfd--session-create
-                        :root (file-name-as-directory (expand-file-name root))
-                        :hidden hidden
-                        :rg-program (helm-rgfd--rg-program)
-                        :fd-program (helm-rgfd--fd-program))))
+        (let ((session (helm-rgfd--make-session (file-name-as-directory (expand-file-name root)) hidden)))
           (helm-rgfd--set-pattern session pattern)
           (rgfd-helper-check--wait session)
           session)
@@ -157,12 +153,12 @@
           ;; Error status equivalence (bad regex)
           (let ((sa (rgfd-helper-check--run 'A root "a(b" nil 100 100))
                 (sc (rgfd-helper-check--run 'C root "a(b" nil 100 100)))
-            (unless (and (eq (helm-rgfd--search-status (helm-rgfd--session-rg sa)) 'error)
-                         (eq (helm-rgfd--search-status (helm-rgfd--session-rg sc)) 'error))
+            (unless (and (eq (helm-rgfd--search-status (helm-rgfd--search-of sa 'rg)) 'error)
+                         (eq (helm-rgfd--search-status (helm-rgfd--search-of sc 'rg)) 'error))
               (error "fixture bad-regex: expected error status"))
             (unless (string-match-p "regex"
                                     (or (helm-rgfd--search-error
-                                         (helm-rgfd--session-rg sc))
+                                         (helm-rgfd--search-of sc 'rg))
                                         ""))
               (error "fixture bad-regex: missing stderr in C")))
 
@@ -211,8 +207,8 @@
     ;; 2. Uncapped fd equivalence for "render" (9k files)
     (let* ((sa (rgfd-helper-check--run 'A root "render" nil 50 50000))
            (sc (rgfd-helper-check--run 'C root "render" nil 50 50000))
-           (ra (helm-rgfd--session-fd sa))
-           (rc (helm-rgfd--session-fd sc)))
+           (ra (helm-rgfd--search-of sa 'fd))
+           (rc (helm-rgfd--search-of sc 'fd)))
       (rgfd-helper-check--assert-search-meta "tree uncapped fd render" rc)
       (rgfd-helper-check--assert-equal-sets
        "tree uncapped fd render"
@@ -248,10 +244,7 @@
           (helm-rgfd-fd-limit 100000))
       (advice-add 'helm-rgfd--start-search :override #'rgfd-helper-backend--start-search)
       (unwind-protect
-          (let ((session (helm-rgfd--session-create
-                          :root root :hidden nil
-                          :rg-program (helm-rgfd--rg-program)
-                          :fd-program (helm-rgfd--fd-program))))
+          (let ((session (helm-rgfd--make-session root nil)))
             (helm-rgfd--set-pattern session "e")
             (accept-process-output nil 0.05)
             (helm-rgfd--stop-searches session)

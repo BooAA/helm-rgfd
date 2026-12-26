@@ -69,6 +69,7 @@ smart case) and to `fd` (a regexp on the base name, smart case).
 | `RET` | go to the file at the matching line and column | open the file |
 | `C-j` | preview the match (helm stays open) | preview the file |
 | `C-c o` | go to the match in another window | open in another window |
+| `C-c +` | show all collected results, not only the first 100 | same |
 | `TAB` | action menu | action menu |
 | `C-o` | next source | next source |
 
@@ -77,8 +78,13 @@ includes hidden and ignored files. `M-x helm-rgfd-in-directory` searches a
 directory you choose instead of the project root.
 
 Each source header shows the search state: `123...` while running, `123`
-when done, `first 300` when the tool was stopped at its limit, or the error
-(for example an invalid regexp).
+when done, `first 300` when the tool was stopped at its limit, and `, 100
+shown` when only part of the results is displayed. Errors (for example an
+invalid regexp) are shown in the echo area.
+
+When you extend the pattern of a finished search (`uniqtok` → `uniqtok_5`)
+and both patterns are plain strings, the new results are computed from the
+previous ones in Emacs, without running rg and fd again.
 
 ## Customization
 
@@ -90,10 +96,15 @@ when done, `first 300` when the tool was stopped at its limit, or the error
 | `helm-rgfd-fd-executable` | `nil` | fd program; `nil` detects `fdfind` or `fd` |
 | `helm-rgfd-rg-extra-args` | `nil` | extra rg arguments, e.g. `("--type" "cpp")` |
 | `helm-rgfd-fd-extra-args` | `nil` | extra fd arguments, e.g. `("--full-path")` |
+| `helm-rgfd-tools` | `(rg fd)` | which searches to show, in order |
 | `helm-rgfd-rg-limit` / `helm-rgfd-fd-limit` | 300 / 200 | results collected per pattern |
+| `helm-rgfd-display-limit` | 100 | results shown per source (`C-c +` shows all) |
+| `helm-rgfd-narrow` | `t` | narrow finished results instead of searching again |
+| `helm-rgfd-allow-mouse` | `nil` | `helm-allow-mouse` in the session (costs render time) |
 | `helm-rgfd-min-input-length` | 2 | characters before searching |
 | `helm-rgfd-input-idle-delay` | 0.1 | idle seconds before a new search |
 | `helm-rgfd-refresh-interval` | 0.15 | seconds between redisplays while streaming |
+| `helm-rgfd-first-refresh-delay` | 0.01 | delay before showing the first results |
 | `helm-rgfd-max-columns` | 300 | longer lines are shown truncated |
 | `helm-rgfd-use-project` | `t` | search from the project root |
 | `helm-rgfd-kill-preview-buffers` | `t` | kill buffers opened only for a preview |
