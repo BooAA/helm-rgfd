@@ -233,17 +233,26 @@ class TestSession(Base):
         time.sleep(0.3)
         self.assertEqual(self.s.children(), [])
 
-    def test_display_limit_and_show_more(self):
-        self.s.rpc("(setq helm-rgfd-display-limit 2)")
+    def test_paging_and_jump_to_last(self):
+        self.s.rpc("(setq helm-rgfd-page-size 2)")
         snap = self.search("paint")
         self.assertEqual(len(section(snap, "Content")), 2)
-        self.assertIn("3, 2 shown", headers(snap)[0])
+        self.assertIn("3, 1-2", headers(snap)[0])
+        # C-c > jumps to the last match.
         self.s.key("ctrl+c")
-        self.s.key("plus")
-        time.sleep(0.5)
+        self.s.key("greater")
+        time.sleep(0.4)
         snap = self.s.snapshot()
-        self.assertEqual(len(section(snap, "Content")), 3)
-        self.assertNotIn("shown", headers(snap)[0])
+        self.assertIn("3, 2-3", headers(snap)[0])
+        self.assertEqual(
+            self.rpc("(format \"%S\" (helm-get-selection))"),
+            f'("{os.path.join(self.root, "sub/deeper/leaf.txt")}" 1 6)')
+        # C-c < jumps back to the first match.
+        self.s.key("ctrl+c")
+        self.s.key("less")
+        time.sleep(0.4)
+        snap = self.s.snapshot()
+        self.assertIn("3, 1-2", headers(snap)[0])
 
     def test_quit_leaves_no_process(self):
         self.s.launch()
@@ -306,9 +315,9 @@ class TestBigTree(unittest.TestCase):
                     s.type(chunk, delay=0.02)
                 kids = s.children()
                 max_kids = max(max_kids, len(kids))
-                self.assertLessEqual(len(kids), 2, kids)
+                self.assertLessEqual(len(kids), 4, kids)
                 for _, comm in kids:
-                    self.assertIn(comm, ("rg", "fd", "fdfind"))
+                    self.assertIn(comm, ("rg", "fd", "fdfind", "sort"))
             self.assertIsNotNone(settled(s, "render frame wid"))
             procs = [p for p in s.snapshot()["processes"]
                      if p[0].startswith("helm-rgfd")]
@@ -320,7 +329,8 @@ class TestBigTree(unittest.TestCase):
     def test_display_equals_direct_search(self):
         """What is displayed after many throttled refreshes is exactly what
         rg and fd print: nothing lost, nothing duplicated."""
-        evals = [REQUIRE, "(setq helm-rgfd-refresh-interval 0.02)"]
+        evals = [REQUIRE, "(setq helm-rgfd-refresh-interval 0.02)",
+                 "(setq helm-rgfd-page-size 500)"]
         with drive.Session(self.root, "helm-rgfd", evals=evals) as s:
             s.launch()
             time.sleep(0.5)
@@ -362,10 +372,16 @@ class TestBigTree(unittest.TestCase):
             res.append((path[2:] if path.startswith("./") else path) + ":" + rest)
         return res
 
+    def _header_total(self, header):
+        import re
+        m = re.search(r"\[([0-9,]+)", header)
+        return int(m.group(1).replace(",", "")) if m else 0
+
     def test_streaming_monotonic_and_complete(self):
-        """The displayed count only grows while results stream in and
-        ends equal to rg's own output; the header shows the same count."""
-        direct = self.direct_rg(self.root, "uniqtok_[0-5]_")
+        """The header total only grows while results stream in and ends equal
+        to rg's own output; paging reaches the exact last match."""
+        direct = sorted(self.direct_rg(self.root, "uniqtok_[0-5]_"),
+                        key=lambda x: (x.split(":")[0], int(x.split(":")[1])))
         self.assertEqual(len(direct), 600)
         evals = [REQUIRE, "(setq helm-rgfd-refresh-interval 0.05)"]
         with drive.Session(self.root, "helm-rgfd", evals=evals) as s:
@@ -376,25 +392,41 @@ class TestBigTree(unittest.TestCase):
             deadline = time.time() + 10
             while time.time() < deadline:
                 snap = s.snapshot()
-                if (snap["pattern"] == "uniqtok_[0-5]_"
-                        and not any("updating" in h for h in headers(snap))):
-                    counts.append(len(section(snap, "Content") or []))
-                    if (not any("..." in h for h in headers(snap))
+                hs = headers(snap)
+                if (snap["pattern"] == "uniqtok_[0-5]_" and hs
+                        and "updating" not in hs[0]):
+                    counts.append(self._header_total(hs[0]))
+                    if ("..." not in hs[0]
                             and not s.children() and counts[-1] > 0):
                         break
                 time.sleep(0.03)
             snap = settled(s, "uniqtok_[0-5]_")
+            first_page = section(snap, "Content")
+            header0 = headers(snap)[0]
+            # Jump to last page and verify the last candidate equals rg's last line.
+            s.key("ctrl+c")
+            s.key("greater")
+            time.sleep(0.4)
+            snap_last = s.snapshot()
+            last_page = section(snap_last, "Content")
+            header_last = headers(snap_last)[0]
+            s.key("ctrl+g")
+            time.sleep(0.3)
+            leaked = s.rpc("(cl-remove-if-not (lambda (b) (string-prefix-p \" *helm-rgfd-\" (buffer-name b))) (buffer-list))")
         self.assertEqual(counts, sorted(counts), counts)
-        content = section(snap, "Content")
-        self.assertEqual(content, sorted(direct, key=lambda x: (
-            x.split(":")[0], int(x.split(":")[1]))))
-        self.assertIn("[%d]" % len(direct), headers(snap)[0])
+        self.assertEqual(self._header_total(header0), len(direct))
+        self.assertEqual(first_page, direct[:len(first_page)])
+        self.assertEqual(last_page[-1], direct[-1])
+        self.assertIn("600]", header_last)
+        self.assertEqual(leaked or [], [])
         print("streamed counts:", counts, file=sys.stderr)
 
     def test_retype_shows_identical_set(self):
         """Type, delete everything, retype: the same complete list each time."""
-        direct = self.direct_rg(self.root, "uniqtok_[0-5]_")
+        direct = sorted(self.direct_rg(self.root, "uniqtok_[0-5]_"),
+                        key=lambda x: (x.split(":")[0], int(x.split(":")[1])))
         lists = []
+        lasts = []
         with drive.Session(self.root, "helm-rgfd", evals=[REQUIRE]) as s:
             s.launch()
             time.sleep(0.5)
@@ -402,34 +434,164 @@ class TestBigTree(unittest.TestCase):
                 s.type("uniqtok_[0-5]_", delay=0.12)
                 snap = settled(s, "uniqtok_[0-5]_")
                 lists.append(section(snap, "Content"))
+                self.assertEqual(self._header_total(headers(snap)[0]), len(direct))
+                s.key("ctrl+c")
+                s.key("greater")
+                time.sleep(0.3)
+                lasts.append(section(s.snapshot(), "Content")[-1])
                 s.press("BackSpace", "\x7f", len("uniqtok_[0-5]_"), 0.03)
                 self.assertIsNotNone(settled(s, ""))
-        for l in lists:
-            self.assertEqual(sorted(l), sorted(direct))
+        self.assertEqual(lists[0], direct[:len(lists[0])])
         self.assertEqual(lists[0], lists[1])
         self.assertEqual(lists[1], lists[2])
+        self.assertEqual(lasts, [direct[-1]] * 3)
 
-    def test_selection_kept_across_refresh(self):
-        """A refresh that re-renders the sources keeps the selected
-        candidate (here the re-render of C-c + showing more results)."""
-        evals = [REQUIRE, "(setq helm-rgfd-display-limit 5)"]
+    def test_selection_kept_across_page_slide(self):
+        """Auto-paging near the end of a page keeps the selected candidate
+        and extends into the next page."""
+        evals = [REQUIRE, "(setq helm-rgfd-page-size 20)"]
         with drive.Session(self.root, "helm-rgfd", evals=evals) as s:
             s.launch()
             time.sleep(0.5)
             s.type("alpha", delay=0.02)
-            self.assertIsNotNone(settled(s, "alpha"))
-            self.assertEqual(len(section(s.snapshot(), "Content")), 5)
-            s.key("ctrl+n")
-            s.key("ctrl+n")
-            s.key("ctrl+n")
-            time.sleep(0.2)
-            before = s.rpc("(format \"%S\" (helm-get-selection))")
-            s.key("ctrl+c")
-            s.key("plus")
+            snap0 = settled(s, "alpha")
+            self.assertIsNotNone(snap0)
+            self.assertEqual(len(section(snap0, "Content")), 20)
+            self.assertIn("1-20]", headers(snap0)[0])
+            # Move down into the slide margin (16 lines down -> idx 16 >= 20-4).
+            s.press("ctrl+n", "\x0e", 16, 0.03)
+            time.sleep(0.3)
+            snap1 = s.snapshot()
+            self.assertIn("11-30]", headers(snap1)[0])
+            # Keep moving into the next page too (10 more lines -> idx 16).
+            s.press("ctrl+n", "\x0e", 10, 0.03)
+            time.sleep(0.3)
+            snap2 = s.snapshot()
+            self.assertIn("21-40]", headers(snap2)[0])
+
+    def test_marked_candidates_across_pages(self):
+        """Candidates marked on different pages are all opened by RET."""
+        evals = [REQUIRE, "(setq helm-rgfd-page-size 10)"]
+        with drive.Session(self.root, "helm-rgfd", evals=evals) as s:
+            s.launch()
             time.sleep(0.5)
-            after = s.rpc("(format \"%S\" (helm-get-selection))")
-            self.assertGreater(len(section(s.snapshot(), "Content")), 5)
-            self.assertEqual(before, after)
+            s.type("uniqtok_[0-5]_", delay=0.02)
+            self.assertIsNotNone(settled(s, "uniqtok_[0-5]_"))
+            f1 = s.rpc("(car (helm-get-selection))")
+            s.key("ctrl+space")
+            time.sleep(0.2)
+            s.key("ctrl+c")
+            s.key("greater")
+            time.sleep(0.4)
+            f2 = s.rpc("(car (helm-get-selection))")
+            self.assertNotEqual(f1, f2)
+            s.key("ctrl+space")
+            time.sleep(0.2)
+            s.key("Return")
+            time.sleep(0.5)
+            opened = s.rpc(
+                "(delq nil (mapcar #'buffer-file-name (buffer-list)))") or []
+            self.assertIn(f1, opened)
+            self.assertIn(f2, opened)
+
+
+@unittest.skipUnless(os.path.isdir("/tmp/linux"), "/tmp/linux not present")
+class TestKernelTree(unittest.TestCase):
+    """Real Linux kernel tree: exact totals, paging to last match, overflow."""
+
+    ROOT = "/tmp/linux"
+
+    def _header_total(self, header):
+        import re
+        m = re.search(r"\[([0-9,]+)", header)
+        return int(m.group(1).replace(",", "")) if m else 0
+
+    def _direct_rg_count_and_last(self, pattern):
+        p1 = subprocess.Popen(
+            ["rg", "--no-heading", "--line-number", "--column", "--null",
+             "--color=never", "--smart-case", "--max-columns=300",
+             "--max-columns-preview", "-e", pattern, "--", "."],
+            cwd=self.ROOT, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        p2 = subprocess.Popen(
+            ["sort", "-s", "-t", "\\0", "-k1,1"],
+            stdin=p1.stdout, stdout=subprocess.PIPE,
+            env={**os.environ, "LC_ALL": "C"})
+        p1.stdout.close()
+        count = 0
+        last = b""
+        for line in p2.stdout:
+            count += 1
+            last = line
+        p2.stdout.close()
+        p2.wait()
+        p1.wait()
+        raw = last.decode("utf-8", errors="replace").rstrip("\r\n")
+        path, rest = raw.split("\0", 1)
+        if path.startswith("./"):
+            path = path[2:]
+        ln, _col, text = rest.split(":", 2)
+        return count, f"{path}:{ln}:{text}"
+
+    def _direct_fd_count(self, pattern):
+        fd_name = "fdfind" if shutil.which("fdfind") else "fd"
+        out = subprocess.run(
+            [fd_name, "--color=never", "--print0", "--type", "f", "--type", "l",
+             "--", pattern], cwd=self.ROOT, capture_output=True).stdout
+        return out.count(b"\0")
+
+    def test_kernel_kswapd_and_static_exact_and_last_match(self):
+        exp_k_n, exp_k_last = self._direct_rg_count_and_last("kswapd")
+        exp_s_n, exp_s_last = self._direct_rg_count_and_last("static")
+        exp_s_fd = self._direct_fd_count("static")
+        with drive.Session(self.ROOT, "helm-rgfd", evals=[REQUIRE]) as s:
+            s.launch()
+            time.sleep(0.5)
+            # 1. kswapd
+            s.type("kswapd", delay=0.03)
+            snap = settled(s, "kswapd", timeout=15)
+            self.assertIsNotNone(snap)
+            self.assertEqual(self._header_total(headers(snap)[0]), exp_k_n)
+            s.key("ctrl+c")
+            s.key("greater")
+            time.sleep(0.4)
+            self.assertEqual(section(s.snapshot(), "Content")[-1], exp_k_last)
+            # Clear and search static (~957k matches)
+            s.press("BackSpace", "\x7f", 6, 0.02)
+            self.assertIsNotNone(settled(s, ""))
+            s.type("static", delay=0.03)
+            snap = settled(s, "static", timeout=25)
+            self.assertIsNotNone(snap)
+            hs = headers(snap)
+            self.assertEqual(self._header_total(hs[0]), exp_s_n)
+            self.assertEqual(self._header_total(hs[1]), exp_s_fd)
+            # Jump to the very last match of ~957k matches!
+            s.key("ctrl+c")
+            s.key("greater")
+            time.sleep(0.5)
+            self.assertEqual(section(s.snapshot(), "Content")[-1], exp_s_last)
+            s.key("ctrl+g")
+            time.sleep(0.4)
+            self.assertEqual(s.children(), [])
+            leaked = s.rpc("(cl-remove-if-not (lambda (b) (string-prefix-p \" *helm-rgfd-\" (buffer-name b))) (buffer-list))")
+            self.assertEqual(leaked or [], [])
+
+    def test_kernel_flood_e_safety_limit_and_fd_exact(self):
+        exp_e_fd = self._direct_fd_count("e")
+        evals = [REQUIRE, "(setq helm-rgfd-min-input-length 1)"]
+        with drive.Session(self.ROOT, "helm-rgfd", evals=evals) as s:
+            s.launch()
+            time.sleep(0.5)
+            s.type("e", delay=0.05)
+            snap = settled(s, "e", timeout=30)
+            self.assertIsNotNone(snap)
+            hs = headers(snap)
+            self.assertIn("too many matches", hs[0])
+            self.assertEqual(self._header_total(hs[1]), exp_e_fd)
+            s.key("ctrl+g")
+            time.sleep(0.4)
+            self.assertEqual(s.children(), [])
+            leaked = s.rpc("(cl-remove-if-not (lambda (b) (string-prefix-p \" *helm-rgfd-\" (buffer-name b))) (buffer-list))")
+            self.assertEqual(leaked or [], [])
 
 
 if __name__ == "__main__":

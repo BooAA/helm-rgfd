@@ -49,13 +49,17 @@ git work tree (an empty .git directory) so ignore files apply."
   (helm-rgfd--make-session root hidden))
 
 (defun helm-rgfd-test--wait (session)
-  "Wait until the searches of SESSION are finished."
+  "Wait until the searches of SESSION are finished (including sorting)."
   (let ((deadline (+ (float-time) helm-rgfd-test--timeout)))
     (while (and (< (float-time) deadline)
                 (cl-some (lambda (s)
-                           (and s (or (eq (helm-rgfd--search-status s) 'running)
+                           (and s (or (helm-rgfd--search-busy-p s)
                                       (process-live-p
-                                       (helm-rgfd--search-process s)))))
+                                       (helm-rgfd--search-process s))
+                                      (process-live-p
+                                       (helm-rgfd--search-sort-process s))
+                                      (timerp
+                                       (helm-rgfd--search-sort-timer s)))))
                          (helm-rgfd--all-searches session)))
       (accept-process-output nil 0.02))
     (should (< (float-time) deadline))))
@@ -67,10 +71,14 @@ git work tree (an empty .git directory) so ignore files apply."
     (helm-rgfd-test--wait session)
     session))
 
+(defun helm-rgfd-test--all (session tool)
+  "Return all parsed candidates of TOOL in SESSION."
+  (helm-rgfd--search-all (helm-rgfd--search-of session tool)
+                         (helm-rgfd--session-root session)))
+
 (defun helm-rgfd-test--reals (session tool)
   "Return the real values found by TOOL in SESSION, sorted."
-  (sort (mapcar #'cdr (helm-rgfd--search-visible
-                       (helm-rgfd--search-of session tool)))
+  (sort (mapcar #'cdr (helm-rgfd-test--all session tool))
         (lambda (a b) (string< (format "%S" a) (format "%S" b)))))
 
 (defun helm-rgfd-test--our-processes ()
@@ -78,6 +86,11 @@ git work tree (an empty .git directory) so ignore files apply."
   (cl-remove-if-not (lambda (p) (and (string-prefix-p "helm-rgfd-" (process-name p))
                                      (process-live-p p)))
                     (process-list)))
+
+(defun helm-rgfd-test--our-buffers ()
+  "Return live hidden buffers created by helm-rgfd."
+  (cl-remove-if-not (lambda (b) (string-prefix-p " *helm-rgfd-" (buffer-name b)))
+                    (buffer-list)))
 
 ;;;; Parsing
 
@@ -191,8 +204,7 @@ git work tree (an empty .git directory) so ignore files apply."
       '(("u.txt" . "first\nh\u00e9ll\u00f6 w\u00f6rld needle here\n"))
     ;; Take the column from rg itself: it is a byte offset.
     (let* ((session (helm-rgfd-test--search root "needle"))
-           (cand (cdr (car (helm-rgfd--search-visible
-                            (helm-rgfd--search-of session 'rg))))))
+           (cand (cdr (car (helm-rgfd-test--all session 'rg)))))
       (should (equal (nth 1 cand) 2))
       (should (> (nth 2 cand) (length "h\u00e9ll\u00f6 w\u00f6rld ")))
       (let ((buf nil))
@@ -250,20 +262,35 @@ git work tree (an empty .git directory) so ignore files apply."
       (should-not (helm-rgfd--search-of session 'fd))
       (should-not (helm-rgfd-test--our-processes)))))
 
-(ert-deftest helm-rgfd-test-limit ()
+(ert-deftest helm-rgfd-test-safety-limit ()
   (helm-rgfd-test--with-tree root
       (cl-loop for i below 60
                collect (cons (format "d/match_%02d.txt" i) "match\nmatch\n"))
-    (let* ((helm-rgfd-rg-limit 7)
-           (helm-rgfd-fd-limit 5)
+    ;; Match-count safety limit.
+    (let* ((helm-rgfd-max-matches 7)
+           (helm-rgfd-max-output-bytes nil)
            (session (helm-rgfd-test--search root "match")))
-      (let ((rg (helm-rgfd--search-of session 'rg))
-            (fd (helm-rgfd--search-of session 'fd)))
-        (should (eq (helm-rgfd--search-status rg) 'limit))
-        (should (= (helm-rgfd--search-count rg) 7))
-        (should (= (length (helm-rgfd--search-visible rg)) 7))
-        (should (eq (helm-rgfd--search-status fd) 'limit))
-        (should (= (helm-rgfd--search-count fd) 5)))
+      (unwind-protect
+          (let ((rg (helm-rgfd--search-of session 'rg))
+                (fd (helm-rgfd--search-of session 'fd)))
+            (should (eq (helm-rgfd--search-status rg) 'overflow))
+            (should (> (helm-rgfd--search-count rg) 7))
+            (should (string-match-p "too many matches"
+                                    (helm-rgfd--header session 'rg "Content")))
+            (should (eq (helm-rgfd--search-status fd) 'overflow))
+            (should-not (helm-rgfd--narrowable-p rg "match_")))
+        (helm-rgfd--session-stop session))
+      (should-not (helm-rgfd-test--our-processes)))
+    ;; Byte-size safety limit.
+    (let* ((helm-rgfd-max-matches nil)
+           (helm-rgfd-max-output-bytes 200)
+           (session (helm-rgfd-test--search root "match")))
+      (unwind-protect
+          (let ((rg (helm-rgfd--search-of session 'rg)))
+            (should (eq (helm-rgfd--search-status rg) 'overflow))
+            (should (string-match-p "too many matches"
+                                    (helm-rgfd--status-string rg))))
+        (helm-rgfd--session-stop session))
       (should-not (helm-rgfd-test--our-processes)))))
 
 (ert-deftest helm-rgfd-test-hidden-and-ignored ()
@@ -328,18 +355,17 @@ git work tree (an empty .git directory) so ignore files apply."
   (helm-rgfd-test--with-tree root '(("a.txt" . "foo\nfoobar\n"))
     (let ((helm-rgfd-narrow nil)
           (session (helm-rgfd-test--search root "foo")))
-      (let ((old (helm-rgfd--search-visible (helm-rgfd--search-of session 'rg))))
-        (should (= (length old) 2))
-        (helm-rgfd--set-pattern session "foob")
-        ;; Nothing read yet: the previous results are still visible.
-        (should (equal (helm-rgfd--search-visible (helm-rgfd--search-of session 'rg))
-                       old))
-        (should (equal (helm-rgfd--status-string (helm-rgfd--search-of session 'rg))
-                       "updating..."))
-        (helm-rgfd-test--wait session)
-        (should (= (length (helm-rgfd--search-visible
-                            (helm-rgfd--search-of session 'rg)))
-                   1))))))
+      (unwind-protect
+          (let ((old (helm-rgfd--displayed session 'rg)))
+            (should (= (length old) 2))
+            (helm-rgfd--set-pattern session "foob")
+            ;; Nothing read yet: the previous results are still visible.
+            (should (equal (helm-rgfd--displayed session 'rg) old))
+            (should (equal (helm-rgfd--status-string (helm-rgfd--search-of session 'rg))
+                           "updating..."))
+            (helm-rgfd-test--wait session)
+            (should (= (length (helm-rgfd--displayed session 'rg)) 1)))
+        (helm-rgfd--session-stop session)))))
 
 (ert-deftest helm-rgfd-test-refresh-matches ()
   (helm-rgfd-test--with-tree root '(("a/needle.txt" . "needle\n"))
@@ -356,21 +382,35 @@ git work tree (an empty .git directory) so ignore files apply."
       (let ((helm-source-filter '("Files (fd)")))
         (should (= (length (helm-rgfd--refresh-matches session)) 1))))))
 
-(ert-deftest helm-rgfd-test-display-limit ()
+(ert-deftest helm-rgfd-test-paging-and-headers ()
   (helm-rgfd-test--with-tree root
-      (cl-loop for i below 10 collect (cons (format "f%d.txt" i) "cap\n"))
-    (let* ((helm-rgfd-display-limit 3)
+      (cl-loop for i below 25 collect (cons (format "f%02d.txt" i) "cap\n"))
+    (let* ((helm-rgfd-page-size 6)
            (session (helm-rgfd-test--search root "cap")))
-      (should (= (length (helm-rgfd--displayed session 'rg)) 3))
-      (should (equal (helm-rgfd--displayed session 'rg)
-                     (seq-take (helm-rgfd--search-visible
-                                (helm-rgfd--search-of session 'rg))
-                               3)))
-      (should (string-match-p "\\[10, 3 shown\\]"
-                              (helm-rgfd--header session 'rg "Content")))
-      (setf (helm-rgfd--session-display-limit session) nil)
-      (should (= (length (helm-rgfd--displayed session 'rg)) 10))
-      (should-not (string-match-p "shown" (helm-rgfd--header session 'rg "C"))))))
+      (unwind-protect
+          (let* ((rg (helm-rgfd--search-of session 'rg))
+                 (all (helm-rgfd-test--all session 'rg)))
+            (should (= (length all) 25))
+            (should (= (length (helm-rgfd--displayed session 'rg)) 6))
+            (should (equal (helm-rgfd--displayed session 'rg) (seq-take all 6)))
+            (should (string-match-p "\\[25, 1-6\\]"
+                                    (helm-rgfd--header session 'rg "Content")))
+            ;; Advance to middle page.
+            (setf (helm-rgfd--search-page-offset rg) 10)
+            (should (equal (helm-rgfd--displayed session 'rg)
+                           (cl-subseq all 10 16)))
+            (should (string-match-p "\\[25, 11-16\\]"
+                                    (helm-rgfd--header session 'rg "Content")))
+            ;; Jump to last page.
+            (setf (helm-rgfd--search-page-offset rg) 19)
+            (should (equal (helm-rgfd--displayed session 'rg)
+                           (cl-subseq all 19 25)))
+            (should (string-match-p "\\[25, 20-25\\]"
+                                    (helm-rgfd--header session 'rg "Content")))
+            ;; Jump back to start.
+            (setf (helm-rgfd--search-page-offset rg) 0)
+            (should (equal (helm-rgfd--displayed session 'rg) (seq-take all 6))))
+        (helm-rgfd--session-stop session)))))
 
 (ert-deftest helm-rgfd-test-session-stop ()
   (helm-rgfd-test--with-tree root
@@ -458,12 +498,12 @@ git work tree (an empty .git directory) so ignore files apply."
                      (tpos (string-search ":" disp lpos)))
                 (list (file-relative-name file root) line col
                       (substring-no-properties disp (1+ tpos))))))
-          (helm-rgfd--search-visible (helm-rgfd--search-of session 'rg))))
+          (helm-rgfd-test--all session 'rg)))
 
 (defun helm-rgfd-test--ours-fd (session)
   "Return the fd results of SESSION as relative names."
   (mapcar (lambda (cand) (substring-no-properties (car cand)))
-          (helm-rgfd--search-visible (helm-rgfd--search-of session 'fd))))
+          (helm-rgfd-test--all session 'fd)))
 
 (defun helm-rgfd-test--sorted (list)
   "Return LIST sorted by printed representation."
@@ -473,25 +513,25 @@ git work tree (an empty .git directory) so ignore files apply."
 (ert-deftest helm-rgfd-test-property-same-as-direct ()
   "Results equal running rg and fd directly, for many queries."
   (helm-rgfd-test--with-tree root helm-rgfd-test--corpus
-    (let ((helm-rgfd-rg-limit 100000)
-          (helm-rgfd-fd-limit 100000)
-          (helm-rgfd-min-input-length 1)
+    (let ((helm-rgfd-min-input-length 1)
           (helm-rgfd-narrow nil))
       (dolist (hidden '(nil t))
         (dolist (q helm-rgfd-test--queries)
           (let* ((session (helm-rgfd-test--search root q hidden))
                  (ours-rg (helm-rgfd-test--ours-rg session root))
                  (ours-fd (helm-rgfd-test--ours-fd session)))
-            (ert-info ((format "query %S hidden %S" q hidden))
-              ;; No duplicates.
-              (should (= (length ours-rg) (length (delete-dups (copy-sequence ours-rg)))))
-              (should (= (length ours-fd) (length (delete-dups (copy-sequence ours-fd)))))
-              (should (equal (helm-rgfd-test--sorted ours-rg)
-                             (helm-rgfd-test--sorted
-                              (helm-rgfd-test--direct-rg root q hidden))))
-              (should (equal (helm-rgfd-test--sorted ours-fd)
-                             (helm-rgfd-test--sorted
-                              (helm-rgfd-test--direct-fd root q hidden)))))))))))
+            (unwind-protect
+                (ert-info ((format "query %S hidden %S" q hidden))
+                  ;; No duplicates.
+                  (should (= (length ours-rg) (length (delete-dups (copy-sequence ours-rg)))))
+                  (should (= (length ours-fd) (length (delete-dups (copy-sequence ours-fd)))))
+                  (should (equal (helm-rgfd-test--sorted ours-rg)
+                                 (helm-rgfd-test--sorted
+                                  (helm-rgfd-test--direct-rg root q hidden))))
+                  (should (equal (helm-rgfd-test--sorted ours-fd)
+                                 (helm-rgfd-test--sorted
+                                  (helm-rgfd-test--direct-fd root q hidden)))))
+              (helm-rgfd--session-stop session))))))))
 
 (ert-deftest helm-rgfd-test-property-jump-targets ()
   "Every content match jumps to a position where the query matches."
@@ -500,17 +540,19 @@ git work tree (an empty .git directory) so ignore files apply."
           (helm-rgfd-narrow nil))
       (dolist (q '("render" "caf\u00e9" "\u6e2c\u8a66" "smile" "br\u00fbl\u00e9e" "tail"))
         (let ((session (helm-rgfd-test--search root q)))
-          (dolist (cand (helm-rgfd--search-visible (helm-rgfd--search-of session 'rg)))
-            (ert-info ((format "query %S candidate %S" q (cdr cand)))
-              (let (buf)
-                (unwind-protect
-                    (save-window-excursion
-                      (helm-rgfd--visit-match (cdr cand) #'find-file)
-                      (setq buf (current-buffer))
-                      (should (= (line-number-at-pos) (nth 1 (cdr cand))))
-                      (let ((case-fold-search (helm-rgfd--smart-case-fold q)))
-                        (should (looking-at (regexp-quote q)))))
-                  (when buf (kill-buffer buf)))))))))))
+          (unwind-protect
+              (dolist (cand (helm-rgfd-test--all session 'rg))
+                (ert-info ((format "query %S candidate %S" q (cdr cand)))
+                  (let (buf)
+                    (unwind-protect
+                        (save-window-excursion
+                          (helm-rgfd--visit-match (cdr cand) #'find-file)
+                          (setq buf (current-buffer))
+                          (should (= (line-number-at-pos) (nth 1 (cdr cand))))
+                          (let ((case-fold-search (helm-rgfd--smart-case-fold q)))
+                            (should (looking-at (regexp-quote q)))))
+                      (when buf (kill-buffer buf))))))
+            (helm-rgfd--session-stop session)))))))
 
 (ert-deftest helm-rgfd-test-binary-and-long-lines ()
   (helm-rgfd-test--with-tree root
@@ -518,20 +560,24 @@ git work tree (an empty .git directory) so ignore files apply."
         ("min/x.min.js" . ,(concat (mapconcat #'identity (make-list 2000 "word") ";")
                                    ";render;" (make-string 1000 ?y) "\n")))
     (let* ((session (helm-rgfd-test--search root "render"))
-           (rg (helm-rgfd--search-visible (helm-rgfd--search-of session 'rg))))
-      ;; The binary file is skipped, the long line shown truncated.
-      (should (= (length rg) 1))
-      (should (string-match-p "min/x.min.js:1:word;word" (car (car rg))))
-      (should (< (length (car (car rg))) 400)))))
+           (rg (helm-rgfd-test--all session 'rg)))
+      (unwind-protect
+          (progn
+            ;; The binary file is skipped, the long line shown truncated.
+            (should (= (length rg) 1))
+            (should (string-match-p "min/x.min.js:1:word;word" (car (car rg))))
+            (should (< (length (car (car rg))) 400)))
+        (helm-rgfd--session-stop session)))))
 
 (defun helm-rgfd-test--feed (tool records pattern seed)
   "Feed RECORDS of TOOL to the filter in random chunks; check snapshots.
-Return the final visible candidates."
+Return all final parsed candidates."
   (let* ((session (helm-rgfd--session-create :root "/r/" :tools (list tool)))
-         (search (helm-rgfd--search-create :tool tool :pattern pattern))
+         (buf (helm-rgfd--make-buffer tool))
+         (search (helm-rgfd--search-create :tool tool :pattern pattern :buffer buf))
          (proc (make-pipe-process :name "helm-rgfd-test-dummy" :noquery t
                                   :buffer nil :sentinel #'ignore))
-         (data (apply #'concat records))
+         (data (encode-coding-string (apply #'concat records) 'utf-8-unix))
          (state (cl-make-random-state seed))
          (pos 0) (prev nil))
     (unwind-protect
@@ -542,7 +588,7 @@ Return the final visible candidates."
             (let ((end (min (length data) (+ pos 1 (cl-random 300 state)))))
               (helm-rgfd--filter session search proc (substring data pos end))
               (setq pos end)
-              (let ((now (helm-rgfd--search-visible search)))
+              (let ((now (helm-rgfd--search-all search "/r/")))
                 ;; Append only: what was shown stays, in the same order.
                 (should (equal prev (cl-subseq now 0 (length prev))))
                 (setq prev now))))
@@ -552,25 +598,23 @@ Return the final visible candidates."
 
 (ert-deftest helm-rgfd-test-chunked-output ()
   "Records split at any byte arrive exactly once, in order."
-  (let ((helm-rgfd-rg-limit 100000)
-        (helm-rgfd-fd-limit 100000))
-    (dolist (seed '(1 2 3 4 5))
-      (let* ((n 500)
-             (rg (cl-loop for i below n collect
-                          (format "\e[0m./d/f%d.txt\e[0m\0\e[0m%d\e[0m:\e[0m3\e[0m:\e[0mab\e[0m\e[1mstream\e[0m \u00e9 %d\n"
-                                  i (1+ i) i)))
-             (fd (cl-loop for i below n collect (format "./d/stream_%d.txt\0" i)))
-             (rg-final (helm-rgfd-test--feed 'rg rg "stream" seed))
-             (fd-final (helm-rgfd-test--feed 'fd fd "stream" seed)))
-        (should (equal (mapcar #'cdr rg-final)
-                       (cl-loop for i below n collect
-                                (list (format "/r/d/f%d.txt" i) (1+ i) 3))))
-        (should (equal (mapcar #'substring-no-properties (mapcar #'car rg-final))
-                       (cl-loop for i below n collect
-                                (format "d/f%d.txt:%d:abstream \u00e9 %d" i (1+ i) i))))
-        (should (equal (mapcar #'cdr fd-final)
-                       (cl-loop for i below n collect
-                                (format "/r/d/stream_%d.txt" i))))))))
+  (dolist (seed '(1 2 3 4 5))
+    (let* ((n 500)
+           (rg (cl-loop for i below n collect
+                        (format "\e[0m./d/f%d.txt\e[0m\0\e[0m%d\e[0m:\e[0m3\e[0m:\e[0mab\e[0m\e[1mstream\e[0m \u00e9 %d\n"
+                                i (1+ i) i)))
+           (fd (cl-loop for i below n collect (format "./d/stream_%d.txt\0" i)))
+           (rg-final (helm-rgfd-test--feed 'rg rg "stream" seed))
+           (fd-final (helm-rgfd-test--feed 'fd fd "stream" seed)))
+      (should (equal (mapcar #'cdr rg-final)
+                     (cl-loop for i below n collect
+                              (list (format "/r/d/f%d.txt" i) (1+ i) 3))))
+      (should (equal (mapcar #'substring-no-properties (mapcar #'car rg-final))
+                     (cl-loop for i below n collect
+                              (format "d/f%d.txt:%d:abstream \u00e9 %d" i (1+ i) i))))
+      (should (equal (mapcar #'cdr fd-final)
+                     (cl-loop for i below n collect
+                              (format "/r/d/stream_%d.txt" i)))))))
 
 ;;;; Narrowing
 
@@ -599,10 +643,10 @@ Return the final visible candidates."
               (ert-info ((format "chain %S query %S narrowed %S" chain q narrowed-p))
                 (dolist (tool '(rg fd))
                   (should (equal-including-properties
-                           (helm-rgfd-test--sorted
-                            (helm-rgfd--search-visible (helm-rgfd--search-of session tool)))
-                           (helm-rgfd-test--sorted
-                            (helm-rgfd--search-visible (helm-rgfd--search-of fresh tool))))))))))
+                           (helm-rgfd-test--sorted (helm-rgfd-test--all session tool))
+                           (helm-rgfd-test--sorted (helm-rgfd-test--all fresh tool))))))
+              (helm-rgfd--session-stop fresh)))
+          (helm-rgfd--session-stop session))
         ;; The later patterns of a chain were narrowed, not searched.
         (let ((session (helm-rgfd-test--session root)))
           (helm-rgfd--set-pattern session (car chain))
@@ -632,8 +676,11 @@ Return the final visible candidates."
         (should-not (cl-some #'cdr (narrowed "caf" "caf\u00e9")))
         (should-not (cl-some #'cdr (narrowed "render" "rend")))
         (should-not (cl-some #'cdr (narrowed "Re" "re")))
-        ;; Capped previous search.
-        (let ((helm-rgfd-rg-limit 2) (helm-rgfd-fd-limit 1))
+        ;; Overflowed previous search.
+        (let ((helm-rgfd-max-matches 2))
+          (should-not (cl-some #'cdr (narrowed "e" "en"))))
+        ;; Above narrowing size threshold.
+        (let ((helm-rgfd--narrow-max-count 2))
           (should-not (cl-some #'cdr (narrowed "e" "en"))))
         ;; Extra arguments may change the matching.
         (let ((helm-rgfd-rg-extra-args '("-w")))
@@ -678,14 +725,16 @@ Return the final visible candidates."
   (helm-rgfd-test--with-tree root '(("x" . "x\n"))
     (let ((session (helm-rgfd-test--fake-rg-session
                     root "printf 'a.txt\\0001:1:first\\nb.txt\\0002:3:last'")))
-      (helm-rgfd--set-pattern session "last")
-      (helm-rgfd-test--wait session)
-      (should (equal (mapcar #'cdr (helm-rgfd--search-visible
-                                    (helm-rgfd--search-of session 'rg)))
-                     (list (list (concat root "a.txt") 1 1)
-                           (list (concat root "b.txt") 2 3))))
-      (should (eq (helm-rgfd--search-status (helm-rgfd--search-of session 'rg))
-                  'done)))))
+      (unwind-protect
+          (progn
+            (helm-rgfd--set-pattern session "last")
+            (helm-rgfd-test--wait session)
+            (should (equal (mapcar #'cdr (helm-rgfd-test--all session 'rg))
+                           (list (list (concat root "a.txt") 1 1)
+                                 (list (concat root "b.txt") 2 3))))
+            (should (eq (helm-rgfd--search-status (helm-rgfd--search-of session 'rg))
+                        'done)))
+        (helm-rgfd--session-stop session)))))
 
 (ert-deftest helm-rgfd-test-killed-search-not-complete ()
   "A process killed by a signal is never treated as complete."
@@ -708,12 +757,12 @@ Return the final visible candidates."
       (helm-rgfd--stop-searches session)
       (dolist (s (helm-rgfd--all-searches session))
         (should-not (helm-rgfd--narrowable-p s "kswapd")))
-      ;; Capped.
-      (let ((helm-rgfd-rg-limit 10) (helm-rgfd-fd-limit 10))
+      ;; Overflowed.
+      (let ((helm-rgfd-max-matches 10))
         (helm-rgfd--set-pattern session "kswa")
         (helm-rgfd-test--wait session)
         (should (eq (helm-rgfd--search-status (helm-rgfd--search-of session 'rg))
-                    'limit))
+                    'overflow))
         (should-not (helm-rgfd--narrowable-p (helm-rgfd--search-of session 'rg)
                                              "kswapd")))
       ;; Complete: narrowable, and equal to a fresh search.
@@ -721,8 +770,7 @@ Return the final visible candidates."
       (helm-rgfd-test--wait session)
       (helm-rgfd--set-pattern session "kswapd")
       (should (helm-rgfd--search-narrowed (helm-rgfd--search-of session 'rg)))
-      (should (= (length (helm-rgfd--search-visible (helm-rgfd--search-of session 'rg)))
-                 50))
+      (should (= (length (helm-rgfd-test--all session 'rg)) 50))
       (helm-rgfd--session-stop session))))
 
 (ert-deftest helm-rgfd-test-results-sorted-and-repeatable ()
@@ -734,14 +782,135 @@ Return the final visible candidates."
     (let ((helm-rgfd-narrow nil) runs)
       (dotimes (_ 5)
         (let* ((session (helm-rgfd-test--search root "kswapd"))
-               (vis (mapcar #'cdr (helm-rgfd--search-visible
-                                   (helm-rgfd--search-of session 'rg)))))
+               (vis (mapcar #'cdr (helm-rgfd-test--all session 'rg))))
+          (helm-rgfd--session-stop session)
           (push vis runs)))
       (should (= (length (car runs)) (length (helm-rgfd-test--direct-rg root "kswapd" nil))))
       (dolist (r (cdr runs)) (should (equal r (car runs))))
       (should (equal (car runs)
                      (sort (copy-sequence (car runs))
-                           (lambda (a b) (helm-rgfd--candidate-key< (cons nil a) (cons nil b)))))))))
+                           (lambda (a b)
+                             (or (string< (car a) (car b))
+                                 (and (string= (car a) (car b))
+                                      (or (< (nth 1 a) (nth 1 b))
+                                          (and (= (nth 1 a) (nth 1 b))
+                                               (< (nth 2 a) (nth 2 b)))))))))))))
+
+;;;; v0.4 buffer, paging, sort fallback, hygiene and encoding tests
+
+(ert-deftest helm-rgfd-test-goto-record-both-separators ()
+  "Random and sequential access work for both newline and NUL separators."
+  (dolist (spec '((rg . "\n") (fd . "\0")))
+    (let* ((tool (car spec))
+           (sep (cdr spec))
+           (buf (helm-rgfd--make-buffer tool))
+           (n 200)
+           (search (helm-rgfd--search-create :tool tool :pattern "x"
+                                             :buffer buf :count n)))
+      (unwind-protect
+          (progn
+            (with-current-buffer buf
+              (dotimes (i n)
+                (insert (if (eq tool 'rg)
+                            (format "./f%03d.c\0%d:1:x%d\n" i (1+ i) i)
+                          (format "./f%03d_x.c\0" i)))))
+            (dolist (idx '(0 1 50 199 198 100 101 99 2 0 150 75 195))
+              (let ((cands (helm-rgfd--extract-records search idx 3 "/r/")))
+                (should (= (length cands) (min 3 (- n idx))))
+                (let ((first-real (cdr (car cands))))
+                  (if (eq tool 'rg)
+                      (should (equal first-real
+                                     (list (format "/r/f%03d.c" idx) (1+ idx) 1)))
+                    (should (equal first-real
+                                   (format "/r/f%03d_x.c" idx))))))))
+        (when (buffer-live-p buf) (kill-buffer buf))))))
+
+(ert-deftest helm-rgfd-test-buffers-killed-on-replace-and-stop ()
+  "Hidden buffers are killed when replaced or when the session stops."
+  (let ((before (helm-rgfd-test--our-buffers)))
+    (helm-rgfd-test--with-tree root '(("a.txt" . "alpha\nbeta\n"))
+      (let ((session (helm-rgfd-test--session root)))
+        (helm-rgfd--set-pattern session "alpha")
+        (helm-rgfd-test--wait session)
+        (let ((b1 (helm-rgfd--search-buffer (helm-rgfd--search-of session 'rg))))
+          (should (buffer-live-p b1))
+          (helm-rgfd--set-pattern session "beta")
+          (should-not (buffer-live-p b1))
+          (helm-rgfd-test--wait session)
+          (let ((b2 (helm-rgfd--search-buffer (helm-rgfd--search-of session 'rg))))
+            (should (buffer-live-p b2))
+            (helm-rgfd--session-stop session)
+            (should-not (buffer-live-p b2))))))
+    (should (equal (helm-rgfd-test--our-buffers) before))))
+
+(ert-deftest helm-rgfd-test-sort-fallback-shows-unsorted ()
+  "When external sort is unavailable, complete results show `unsorted'."
+  (helm-rgfd-test--with-tree root '(("b.txt" . "tok\n") ("a.txt" . "tok\n"))
+    (let ((helm-rgfd--sort-support nil))
+      (let ((session (helm-rgfd-test--search root "tok")))
+        (unwind-protect
+            (let ((rg (helm-rgfd--search-of session 'rg)))
+              (should (eq (helm-rgfd--search-status rg) 'done))
+              (should-not (helm-rgfd--search-sorted rg))
+              (should (= (helm-rgfd--search-count rg) 2))
+              (should (string-match-p "2, unsorted"
+                                      (helm-rgfd--status-string rg))))
+          (helm-rgfd--session-stop session))))))
+
+(ert-deftest helm-rgfd-test-non-utf8-and-newline-filename ()
+  "Non-UTF-8 content/filename and filenames with newlines are handled safely."
+  (helm-rgfd-test--with-tree root nil
+    ;; Non-UTF-8 content (raw Latin-1 / 0xff bytes before needle).
+    (let ((latin1 (expand-file-name "latin1.txt" root)))
+      (with-temp-buffer
+        (set-buffer-multibyte nil)
+        (insert "caf\xe9 \xff needle here\n")
+        (let ((coding-system-for-write 'binary))
+          (write-region (point-min) (point-max) latin1 nil 'silent))))
+    ;; Filename containing a newline.
+    (let ((nlfile (expand-file-name "has\nnewline_needle.txt" root)))
+      (with-temp-file nlfile (insert "plain\n")))
+    (let ((session (helm-rgfd-test--search root "needle")))
+      (unwind-protect
+          (let ((rg-cands (helm-rgfd-test--all session 'rg))
+                (fd-cands (helm-rgfd-test--all session 'fd)))
+            ;; Content match found, decoded without error, and jumps to the right file & line.
+            (should (= (length rg-cands) 1))
+            (should (equal (nth 1 (cdr (car rg-cands))) 1))
+            (should (= (nth 2 (cdr (car rg-cands))) 8))
+            (let (buf)
+              (unwind-protect
+                  (save-window-excursion
+                    (helm-rgfd--visit-match (cdr (car rg-cands)) #'find-file)
+                    (setq buf (current-buffer))
+                    (should (equal (buffer-file-name)
+                                   (expand-file-name "latin1.txt" root)))
+                    (should (= (line-number-at-pos) 1)))
+                (when buf (kill-buffer buf))))
+            ;; Newline filename: display has no raw newline, real path is exact.
+            (should (= (length fd-cands) 1))
+            (should-not (string-search "\n" (car (car fd-cands))))
+            (should (equal (cdr (car fd-cands))
+                           (expand-file-name "has\nnewline_needle.txt" root))))
+        (helm-rgfd--session-stop session)))))
+
+(ert-deftest helm-rgfd-test-totals-above-old-cap ()
+  "Common patterns with > 1000 matches report exact totals without truncation."
+  (helm-rgfd-test--with-tree root
+      (cl-loop for i below 300
+               collect (cons (format "d%02d/common_%03d.txt" (% i 10) i)
+                             "common 1\ncommon 2\ncommon 3\ncommon 4\ncommon 5\n"))
+    (let ((session (helm-rgfd-test--search root "common")))
+      (unwind-protect
+          (let ((rg (helm-rgfd--search-of session 'rg))
+                (fd (helm-rgfd--search-of session 'fd)))
+            (should (eq (helm-rgfd--search-status rg) 'done))
+            (should (= (helm-rgfd--search-count rg) 1500))
+            (should (= (length (helm-rgfd-test--all session 'rg)) 1500))
+            (should (string-match-p "\\[1,500," (helm-rgfd--header session 'rg "Content")))
+            (should (eq (helm-rgfd--search-status fd) 'done))
+            (should (= (helm-rgfd--search-count fd) 300)))
+        (helm-rgfd--session-stop session)))))
 
 (provide 'helm-rgfd-test)
 ;;; helm-rgfd-test.el ends here
