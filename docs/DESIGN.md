@@ -163,8 +163,8 @@ The CPU profile of the GUI session agrees: 63% of the time inside
 - Processes are created with `process-adaptive-read-buffering` off; parsing
   and rendering run with `gc-cons-threshold` raised to 64 MiB, which halves
   the number of collections during a burst (section 3.1).
-- Each tool stops itself at its cap (`helm-rgfd-rg-limit` 300,
-  `helm-rgfd-fd-limit` 200). stderr goes to a separate pipe; errors (an
+- Each tool stops itself at its cap (`helm-rgfd-rg-limit` 1000,
+  `helm-rgfd-fd-limit` 500). stderr goes to a separate pipe; errors (an
   invalid regexp…) are shown in the echo area, as helm shows no header for
   an empty source.
 - Cleanup: the sources' `cleanup` functions and an `unwind-protect` around
@@ -175,10 +175,17 @@ The CPU profile of the GUI session agrees: 63% of the time inside
 - Results stream: the first results of a search and the final state are
   shown after `helm-rgfd-first-refresh-delay` (10 ms), intermediate batches
   at most every `helm-rgfd-refresh-interval` (150 ms).
-- **Display cap.** Rendering is the dominant per-refresh cost (section 3.3),
-  so at most `helm-rgfd-display-limit` (100) candidates per source are
-  rendered; more are collected (for narrowing and for `C-c +`, which shows
-  all of them).
+- **Caps.** Each tool stops at its collection cap (`helm-rgfd-rg-limit`
+  1000, `helm-rgfd-fd-limit` 500) and the header then says "first N". All
+  collected candidates are shown by default; rendering them all takes
+  about 13 ms (section 3.3). An optional display cap
+  (`helm-rgfd-display-limit`, `C-c +` to show all) exists for slow
+  machines. An earlier version defaulted to 300/200 collected and 100
+  shown: because rg prints in a different order on every run, a query with
+  ~600 matches showed a different, incomplete subset each time — a user
+  saw a file's matches appear only on a retry. The caps are now high
+  enough for normal queries, and finished results are sorted by file and
+  line so every run shows the same list in the same order.
 - A refresh renders through `helm-update` with the candidate lists passed
   in, so helm cannot skip it because of pending input. When the rendered
   lists did not change (only counts/states changed, e.g. more results beyond
@@ -195,8 +202,9 @@ The CPU profile of the GUI session agrees: 63% of the time inside
 ### 2.4 Incremental narrowing
 
 When the new pattern contains the previous one, both are printable ASCII
-without regexp operators, the previous search of a tool finished below its
-limit, and the tool has no extra arguments (nor, for rg, a ripgrep config
+without regexp operators, the previous search of a tool exited normally
+(not stopped by a new input, by its limit or by a signal), and the tool
+has no extra arguments (nor, for rg, a ripgrep config
 file), the new results are computed from the previous ones in Emacs: same
 smart-case rule as rg/fd, match spans and the byte column recomputed, fd
 matching on the base name. rg results are not narrowed if a previous line
@@ -267,29 +275,33 @@ real session, median of 15, GC excluded, mouse support off.
 |---|---|---|---|---|---|
 | render ms | 0.7 | 1.1 | 1.8 | 3.5 | 5.2 |
 
-With the 100-candidate display cap a full re-render costs about 2 ms; GC
-pauses (10–15 ms in `emacs -Q`, at most a few per search with the GC
-headroom) are the largest remaining interruptions.
+That is about 9 µs per candidate line: rendering all 1500 candidates
+collected at the default caps takes about 13 ms, plus GC.
 
 ### 3.4 Current version
 
-Same harness, medians of 3 runs:
+Same harness, medians of 3 runs, default settings (1000 / 500 collected,
+all shown):
 
 | scenario | timer lateness max ms | input lag p95 / max ms | first results ms (Content / Files) | GC n / longest ms | Emacs CPU s |
 |---|---|---|---|---|---|
-| flood `e` (C-n presses during it) | 15.2 | 9.8 / 10.3 | 125 / 165 | 3 / 12.5 | 0.31 |
-| flood `re` | 12.7 | 10.9 / 11.4 | 128 / 166 | 3 / 14.1 | 0.32 |
-| `render` | 14.3 | 4.2 / 4.2 | 127 / 163 | 2 / 13.8 | 0.13 |
-| 10 keys/s for 5 s | 10.0 | 7.7 / 8.6 | – | 1 / 10.7 | 0.26 |
-| sparse `uniqtok_1999` | 10.6 | 4.1 / 4.5 | 600 / – | 1 / 12.1 | 0.11 |
-| extend a finished search (narrowed) | 11.1 | 3.5 / 3.6 | 112 / – | 2 / 12.8 | 0.20 |
-| only inside 1 MB one-line files | 6.8 | 3.6 / 3.7 | 597 / – | 1 / 11.6 | 0.13 |
-| file names only | 13.5 | 3.5 / 3.5 | – / 120 | 1 / 10.0 | 0.11 |
-| 40-level deep paths | 11.0 | 3.3 / 3.3 | – / 170 | 1 / 10.2 | 0.12 |
+| flood `e` (C-n presses during it) | 31.7 | 11.2 / 30.0 | 137 / 187 | 8 / 15.3 | 0.49 |
+| flood `re` | 19.4 | 12.2 / 32.0 | 145 / 208 | 6 / 15.4 | 0.45 |
+| `render` | 20.9 | 3.6 / 3.6 | 146 / 205 | 5 / 12.9 | 0.20 |
+| sparse `uniqtok_1999` | 19.1 | 3.4 / 3.6 | 421 / – | 1 / 14.2 | 0.12 |
+| extend a finished search (narrowed) | 14.6 | 3.4 / 3.8 | 112 / – | 2 / 12.4 | 0.21 |
+| file names only | 16.1 | 3.7 / 3.7 | – / 120 | 1 / 10.5 | 0.11 |
 
 "First results" counts from the last key and includes the 100 ms input
 debounce. Input lag includes about 3 ms of X event delivery. No run left a
-child process behind; no key was lost.
+child process behind; no key was lost. With the 2000 / 1000 caps tried
+first, a one-letter flood reached 70–90 ms input lag, hence 1000 / 500.
+
+On a Linux kernel tree, `kswapd` (591 matching lines in 82 files) shows
+all 591 lines, identical to rg's output and in the same order, in 20 of 20
+runs typed at 20–250 ms per key with the input cleared between runs; the
+displayed count grows monotonically while streaming (e.g. 27 → 504 →
+586 → 591).
 
 ## 4. Reproducing
 

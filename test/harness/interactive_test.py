@@ -350,6 +350,65 @@ class TestBigTree(unittest.TestCase):
         self.assertEqual(sorted(content), sorted(direct))
         self.assertEqual(sorted(files), sorted(names))
 
+    def direct_rg(self, root, pattern):
+        out = subprocess.run(
+            ["rg", "--no-heading", "--line-number", "--null", "--color=never",
+             "--smart-case", "--max-columns=300", "--max-columns-preview",
+             "-e", pattern, "--", "."],
+            cwd=root, capture_output=True, text=True).stdout
+        res = []
+        for line in out.splitlines():
+            path, rest = line.split("\0", 1)
+            res.append((path[2:] if path.startswith("./") else path) + ":" + rest)
+        return res
+
+    def test_streaming_monotonic_and_complete(self):
+        """The displayed count only grows while results stream in and
+        ends equal to rg's own output; the header shows the same count."""
+        direct = self.direct_rg(self.root, "uniqtok_[0-5]_")
+        self.assertEqual(len(direct), 600)
+        evals = [REQUIRE, "(setq helm-rgfd-refresh-interval 0.05)"]
+        with drive.Session(self.root, "helm-rgfd", evals=evals) as s:
+            s.launch()
+            time.sleep(0.5)
+            s.type("uniqtok_[0-5]_", delay=0.02)
+            counts = []
+            deadline = time.time() + 10
+            while time.time() < deadline:
+                snap = s.snapshot()
+                if (snap["pattern"] == "uniqtok_[0-5]_"
+                        and not any("updating" in h for h in headers(snap))):
+                    counts.append(len(section(snap, "Content") or []))
+                    if (not any("..." in h for h in headers(snap))
+                            and not s.children() and counts[-1] > 0):
+                        break
+                time.sleep(0.03)
+            snap = settled(s, "uniqtok_[0-5]_")
+        self.assertEqual(counts, sorted(counts), counts)
+        content = section(snap, "Content")
+        self.assertEqual(content, sorted(direct, key=lambda x: (
+            x.split(":")[0], int(x.split(":")[1]))))
+        self.assertIn("[%d]" % len(direct), headers(snap)[0])
+        print("streamed counts:", counts, file=sys.stderr)
+
+    def test_retype_shows_identical_set(self):
+        """Type, delete everything, retype: the same complete list each time."""
+        direct = self.direct_rg(self.root, "uniqtok_[0-5]_")
+        lists = []
+        with drive.Session(self.root, "helm-rgfd", evals=[REQUIRE]) as s:
+            s.launch()
+            time.sleep(0.5)
+            for _ in range(3):
+                s.type("uniqtok_[0-5]_", delay=0.12)
+                snap = settled(s, "uniqtok_[0-5]_")
+                lists.append(section(snap, "Content"))
+                s.press("BackSpace", "\x7f", len("uniqtok_[0-5]_"), 0.03)
+                self.assertIsNotNone(settled(s, ""))
+        for l in lists:
+            self.assertEqual(sorted(l), sorted(direct))
+        self.assertEqual(lists[0], lists[1])
+        self.assertEqual(lists[1], lists[2])
+
     def test_selection_kept_across_refresh(self):
         """A refresh that re-renders the sources keeps the selected
         candidate (here the re-render of C-c + showing more results)."""

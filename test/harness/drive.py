@@ -187,7 +187,8 @@ class Session:
             keysym = {" ": "space", "-": "minus", "_": "underscore",
                       ".": "period", "/": "slash", ";": "semicolon",
                       ":": "colon", "+": "plus", "(": "parenleft",
-                      ")": "parenright"}.get(ch, ch)
+                      ")": "parenright", "[": "bracketleft",
+                      "]": "bracketright"}.get(ch, ch)
             self._xdo("key", keysym)
             rest = delay - (time.time() - t)
             if rest > 0:

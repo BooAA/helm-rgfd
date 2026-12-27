@@ -4,7 +4,7 @@
 
 ;; Author: BooAA <s930054123yaoyao@gmail.com>
 ;; Maintainer: BooAA <s930054123yaoyao@gmail.com>
-;; Version: 0.2.0
+;; Version: 0.3.0
 ;; Package-Requires: ((emacs "28.1") (helm "3.9"))
 ;; Keywords: matching, files, convenience
 ;; SPDX-License-Identifier: GPL-3.0-or-later
@@ -92,22 +92,24 @@ For example (\"--type\" \"cpp\") or (\"--no-config\")."
 For example (\"--extension\" \"el\") or (\"--full-path\")."
   :type '(repeat string))
 
-(defcustom helm-rgfd-rg-limit 300
+(defcustom helm-rgfd-rg-limit 1000
   "Maximum number of content matches collected for one pattern.
-rg is stopped once it has produced that many lines."
+rg is stopped once it has produced that many lines; the source
+header then says \"first N\".  rg searches files in parallel, so
+which matches make it below the limit varies between runs."
   :type 'natnum)
 
-(defcustom helm-rgfd-fd-limit 200
+(defcustom helm-rgfd-fd-limit 500
   "Maximum number of file names collected for one pattern.
-fd is stopped once it has produced that many names."
+fd is stopped once it has produced that many names; the source
+header then says \"first N\"."
   :type 'natnum)
 
-(defcustom helm-rgfd-display-limit 100
+(defcustom helm-rgfd-display-limit nil
   "Maximum number of candidates shown per source, or nil for all.
-More results may be collected (see `helm-rgfd-rg-limit' and
-`helm-rgfd-fd-limit'); \\<helm-rgfd-map>\\[helm-rgfd-show-more] shows all
-of them.  Rendering is the main cost of each redisplay, so a small
-value keeps Emacs responsive while results stream in."
+When non-nil, more results may be collected than shown (see
+`helm-rgfd-rg-limit' and `helm-rgfd-fd-limit'); the header then
+says \"N shown\" and \\<helm-rgfd-map>\\[helm-rgfd-show-more] shows all of them."
   :type '(choice (const :tag "All collected" nil) natnum))
 
 (defcustom helm-rgfd-allow-mouse nil
@@ -605,6 +607,26 @@ If SEARCH is still running, set its status to STATUS (default
         (set-process-filter err #'ignore)
         (delete-process err)))))
 
+(defun helm-rgfd--candidate-key< (a b)
+  "Return non-nil if candidate A sorts before candidate B.
+Content matches sort by file, line and column, file names by name."
+  (let ((ra (cdr a)) (rb (cdr b)))
+    (if (consp ra)
+        (or (string< (car ra) (car rb))
+            (and (string= (car ra) (car rb))
+                 (or (< (nth 1 ra) (nth 1 rb))
+                     (and (= (nth 1 ra) (nth 1 rb))
+                          (< (nth 2 ra) (nth 2 rb))))))
+      (string< ra rb))))
+
+(defun helm-rgfd--sort-results (search)
+  "Sort the results of the finished SEARCH, so every run shows them alike.
+rg and fd work in parallel and print in a different order each time."
+  (setf (helm-rgfd--search-results search)
+        ;; Results are kept most recent first.
+        (nreverse (sort (helm-rgfd--search-results search)
+                        #'helm-rgfd--candidate-key<))))
+
 (defun helm-rgfd--add-record (session search record)
   "Add RECORD to the results of SEARCH in SESSION.
 Stop SEARCH when it reaches its limit."
@@ -615,6 +637,7 @@ Stop SEARCH when it reaches its limit."
       (when (>= (cl-incf (helm-rgfd--search-count search))
                 (helm-rgfd--limit (helm-rgfd--search-tool search)))
         (helm-rgfd--stop-search search 'limit)
+        (helm-rgfd--sort-results search)
         (setf (helm-rgfd--search-end-time search) (float-time))))))
 
 (defun helm-rgfd--filter (session search proc output)
@@ -659,14 +682,20 @@ Stop SEARCH when it reaches its limit."
       (when (eq (helm-rgfd--search-status search) 'running)
         (let ((code (process-exit-status proc))
               (tool (helm-rgfd--tool (helm-rgfd--search-tool search))))
+          ;; `done' means complete: only a normal exit qualifies (rg
+          ;; also exits with 2 after errors such as unreadable files,
+          ;; having searched everything else).  A process killed by a
+          ;; signal is an error even if it printed results, so its
+          ;; results are never narrowed as if they were complete.
           (setf (helm-rgfd--search-status search)
-                (if (or (and (eq (process-status proc) 'exit)
-                             (memq code (helm-rgfd--tool-ok-codes tool)))
-                        ;; rg exits with 2 after errors such as unreadable
-                        ;; files even when it found matches.
-                        (> (helm-rgfd--search-count search) 0))
+                (if (and (eq (process-status proc) 'exit)
+                         (or (memq code (helm-rgfd--tool-ok-codes tool))
+                             (and (eq (helm-rgfd--search-tool search) 'rg)
+                                  (= code 2)
+                                  (> (helm-rgfd--search-count search) 0))))
                     'done
                   'error))
+          (helm-rgfd--sort-results search)
           (when (and (eq (helm-rgfd--search-status search) 'error)
                      (helm-rgfd--session-active session))
             ;; With no candidates helm shows no source header, so

@@ -657,5 +657,91 @@ Return the final visible candidates."
                               (helm-rgfd--fd-args "x" nil old-fd))))
       (delete-directory dir t))))
 
+;;;; Completeness
+
+(defun helm-rgfd-test--script (dir name body)
+  "Create an executable shell script NAME in DIR running BODY."
+  (let ((file (expand-file-name name dir)))
+    (with-temp-file file (insert "#!/bin/sh\n" body "\n"))
+    (set-file-modes file #o755)
+    file))
+
+(defun helm-rgfd-test--fake-rg-session (root body)
+  "Return a session in ROOT whose rg is a script running BODY."
+  (let ((session (helm-rgfd-test--session root)))
+    (setf (alist-get 'rg (helm-rgfd--session-programs session))
+          (helm-rgfd-test--script root "fake-rg" body))
+    session))
+
+(ert-deftest helm-rgfd-test-last-record-without-newline ()
+  "The last record is kept when the output does not end in a separator."
+  (helm-rgfd-test--with-tree root '(("x" . "x\n"))
+    (let ((session (helm-rgfd-test--fake-rg-session
+                    root "printf 'a.txt\\0001:1:first\\nb.txt\\0002:3:last'")))
+      (helm-rgfd--set-pattern session "last")
+      (helm-rgfd-test--wait session)
+      (should (equal (mapcar #'cdr (helm-rgfd--search-visible
+                                    (helm-rgfd--search-of session 'rg)))
+                     (list (list (concat root "a.txt") 1 1)
+                           (list (concat root "b.txt") 2 3))))
+      (should (eq (helm-rgfd--search-status (helm-rgfd--search-of session 'rg))
+                  'done)))))
+
+(ert-deftest helm-rgfd-test-killed-search-not-complete ()
+  "A process killed by a signal is never treated as complete."
+  (helm-rgfd-test--with-tree root '(("x" . "x\n"))
+    (let ((session (helm-rgfd-test--fake-rg-session
+                    root "printf 'a.txt\\0001:1:kswap\\n'; kill -9 $$")))
+      (helm-rgfd--set-pattern session "kswap")
+      (helm-rgfd-test--wait session)
+      (let ((rg (helm-rgfd--search-of session 'rg)))
+        (should (eq (helm-rgfd--search-status rg) 'error))
+        (should (= (helm-rgfd--search-count rg) 1))
+        (should-not (helm-rgfd--narrowable-p rg "kswapd"))))))
+
+(ert-deftest helm-rgfd-test-stopped-or-capped-search-not-narrowed ()
+  (helm-rgfd-test--with-tree root
+      (cl-loop for i below 50 collect (cons (format "f%02d.txt" i) "kswap kswapd\n"))
+    (let ((session (helm-rgfd-test--session root)))
+      ;; Stopped by new input.
+      (helm-rgfd--set-pattern session "kswap")
+      (helm-rgfd--stop-searches session)
+      (dolist (s (helm-rgfd--all-searches session))
+        (should-not (helm-rgfd--narrowable-p s "kswapd")))
+      ;; Capped.
+      (let ((helm-rgfd-rg-limit 10) (helm-rgfd-fd-limit 10))
+        (helm-rgfd--set-pattern session "kswa")
+        (helm-rgfd-test--wait session)
+        (should (eq (helm-rgfd--search-status (helm-rgfd--search-of session 'rg))
+                    'limit))
+        (should-not (helm-rgfd--narrowable-p (helm-rgfd--search-of session 'rg)
+                                             "kswapd")))
+      ;; Complete: narrowable, and equal to a fresh search.
+      (helm-rgfd--set-pattern session "kswap")
+      (helm-rgfd-test--wait session)
+      (helm-rgfd--set-pattern session "kswapd")
+      (should (helm-rgfd--search-narrowed (helm-rgfd--search-of session 'rg)))
+      (should (= (length (helm-rgfd--search-visible (helm-rgfd--search-of session 'rg)))
+                 50))
+      (helm-rgfd--session-stop session))))
+
+(ert-deftest helm-rgfd-test-results-sorted-and-repeatable ()
+  "Finished results are complete and in the same order on every run."
+  (helm-rgfd-test--with-tree root
+      (cl-loop for i below 600
+               collect (cons (format "d%02d/f%03d.c" (% i 37) i)
+                             (if (= 0 (% i 7)) "x\nkswapd\nkswapd y\n" "kswapd\n")))
+    (let ((helm-rgfd-narrow nil) runs)
+      (dotimes (_ 5)
+        (let* ((session (helm-rgfd-test--search root "kswapd"))
+               (vis (mapcar #'cdr (helm-rgfd--search-visible
+                                   (helm-rgfd--search-of session 'rg)))))
+          (push vis runs)))
+      (should (= (length (car runs)) (length (helm-rgfd-test--direct-rg root "kswapd" nil))))
+      (dolist (r (cdr runs)) (should (equal r (car runs))))
+      (should (equal (car runs)
+                     (sort (copy-sequence (car runs))
+                           (lambda (a b) (helm-rgfd--candidate-key< (cons nil a) (cons nil b)))))))))
+
 (provide 'helm-rgfd-test)
 ;;; helm-rgfd-test.el ends here

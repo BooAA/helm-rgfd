@@ -6,7 +6,7 @@ as you type, in one [helm](https://github.com/emacs-helm/helm) session:
 
 ```
 rg/fd: render
-Content (rg) in ~/src/project/  [first 300]
+Content (rg) in ~/src/project/  [128]
   ui/view.cc:120:  void RenderFrame(const Frame& frame) {
   ...
 Files (fd)  [42]
@@ -69,7 +69,7 @@ smart case) and to `fd` (a regexp on the base name, smart case).
 | `RET` | go to the file at the matching line and column | open the file |
 | `C-j` | preview the match (helm stays open) | preview the file |
 | `C-c o` | go to the match in another window | open in another window |
-| `C-c +` | show all collected results, not only the first 100 | same |
+| `C-c +` | show all collected results (when `helm-rgfd-display-limit` is set) | same |
 | `TAB` | action menu | action menu |
 | `C-o` | next source | next source |
 
@@ -78,8 +78,9 @@ includes hidden and ignored files. `M-x helm-rgfd-in-directory` searches a
 directory you choose instead of the project root.
 
 Each source header shows the search state: `123...` while running, `123`
-when done, `first 300` when the tool was stopped at its limit, and `, 100
-shown` when only part of the results is displayed. Errors (for example an
+when done (sorted by file and line), `first 1000` when the tool was stopped
+at its limit (refine the pattern), and `, N shown` when
+`helm-rgfd-display-limit` hides some. Errors (for example an
 invalid regexp) are shown in the echo area.
 
 When you extend the pattern of a finished search (`uniqtok` → `uniqtok_5`)
@@ -97,8 +98,8 @@ previous ones in Emacs, without running rg and fd again.
 | `helm-rgfd-rg-extra-args` | `nil` | extra rg arguments, e.g. `("--type" "cpp")` |
 | `helm-rgfd-fd-extra-args` | `nil` | extra fd arguments, e.g. `("--full-path")` |
 | `helm-rgfd-tools` | `(rg fd)` | which searches to show, in order |
-| `helm-rgfd-rg-limit` / `helm-rgfd-fd-limit` | 300 / 200 | results collected per pattern |
-| `helm-rgfd-display-limit` | 100 | results shown per source (`C-c +` shows all) |
+| `helm-rgfd-rg-limit` / `helm-rgfd-fd-limit` | 1000 / 500 | results collected per pattern |
+| `helm-rgfd-display-limit` | `nil` | if set, results shown per source (`C-c +` shows all) |
 | `helm-rgfd-narrow` | `t` | narrow finished results instead of searching again |
 | `helm-rgfd-allow-mouse` | `nil` | `helm-allow-mouse` in the session (costs render time) |
 | `helm-rgfd-min-input-length` | 2 | characters before searching |
