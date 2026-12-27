@@ -251,6 +251,7 @@ cheaper than several times in the middle.")
   stderr-process
   buffer               ; hidden unibyte buffer collecting raw output
   (count 0)            ; number of complete records in buffer
+  (counted-pos 1)      ; buffer position up to which separators were counted
   (status 'running)    ; running, sorting, done, overflow, error or stopped
   (error nil)          ; text written to stderr
   (previous nil)       ; candidates shown until this search has some
@@ -285,6 +286,7 @@ cheaper than several times in the middle.")
   (searches nil)       ; alist (NAME . `helm-rgfd--search')
   (timer nil)          ; pending refresh timer
   (timer-time nil)     ; when it fires
+  (monitor-timer nil)  ; periodic buffer poll timer while processes stream
   (dirty nil)          ; new results not displayed yet
   (last-refresh nil)
   (refreshed-pattern nil)
@@ -778,8 +780,10 @@ Return (NEW-BUF . COUNT) or `fail' if narrowing cannot be exact."
                              (throw 'fail 'fail))
                            (let ((spans (helm-rgfd--literal-spans text pattern)))
                              (when spans
-                               (let* ((col (1+ (string-bytes
-                                                (substring text 0 (caar spans)))))
+                               (let* ((col (1+ (length
+                                                (encode-coding-string
+                                                 (substring text 0 (caar spans))
+                                                 'utf-8-unix))))
                                       (out (encode-coding-string
                                             (concat rel "\0" line ":"
                                                     (number-to-string col) ":"
@@ -1037,28 +1041,75 @@ SEARCH's data buffer."
       (and helm-rgfd-max-output-bytes
            (> (buffer-size buf) helm-rgfd-max-output-bytes))))
 
+(defun helm-rgfd--poll-buffer (search)
+  "Count newly arrived records in SEARCH's buffer and check safety limits.
+Return non-nil if new bytes were seen."
+  (let ((buf (helm-rgfd--search-buffer search)))
+    (when (buffer-live-p buf)
+      (let* ((sep (helm-rgfd--tool-separator
+                   (helm-rgfd--tool (helm-rgfd--search-tool search))))
+             (start (helm-rgfd--search-counted-pos search))
+             (end (with-current-buffer buf (point-max))))
+        (when (> end start)
+          (let ((added (with-current-buffer buf
+                         (helm-rgfd--count-separators sep start end))))
+            (setf (helm-rgfd--search-counted-pos search) end)
+            (when (> added 0)
+              (cl-incf (helm-rgfd--search-count search) added)
+              (when (null (helm-rgfd--search-first-time search))
+                (setf (helm-rgfd--search-first-time search) (float-time))))
+            (when (and (eq (helm-rgfd--search-status search) 'running)
+                       (helm-rgfd--overflow-p search buf))
+              (helm-rgfd--stop-search search 'overflow)
+              (setf (helm-rgfd--search-end-time search) (float-time)))
+            t))))))
+
+(defun helm-rgfd--monitor (session)
+  "Poll running search buffers of SESSION and stop when none are running."
+  (let ((running nil)
+        (changed nil))
+    (when (helm-rgfd--session-active session)
+      (dolist (search (helm-rgfd--all-searches session))
+        (when (eq (helm-rgfd--search-status search) 'running)
+          (when (helm-rgfd--poll-buffer search)
+            (setq changed t))
+          (when (eq (helm-rgfd--search-status search) 'running)
+            (setq running t)))))
+    (when changed
+      (helm-rgfd--schedule-refresh session))
+    (unless running
+      (when (timerp (helm-rgfd--session-monitor-timer session))
+        (cancel-timer (helm-rgfd--session-monitor-timer session)))
+      (setf (helm-rgfd--session-monitor-timer session) nil))))
+
+(defun helm-rgfd--ensure-monitor (session)
+  "Start the periodic buffer poll timer for SESSION if not running."
+  (when (and (helm-rgfd--session-active session)
+             (not (timerp (helm-rgfd--session-monitor-timer session))))
+    (setf (helm-rgfd--session-monitor-timer session)
+          (run-at-time 0.05 0.05 #'helm-rgfd--monitor session))))
+
 (defun helm-rgfd--filter (session search proc output)
-  "Process filter for PROC of SEARCH in SESSION receiving OUTPUT."
+  "Process filter for PROC of SEARCH in SESSION receiving OUTPUT.
+After the first complete record arrives, switches PROC to native
+C buffer insertion (nil filter) to avoid per-chunk Lisp string
+allocation during large floods."
   (when (and (eq proc (helm-rgfd--search-process search))
              (eq (helm-rgfd--search-status search) 'running))
     (let ((buf (helm-rgfd--search-buffer search)))
       (when (buffer-live-p buf)
-        (let* ((sep (helm-rgfd--tool-separator
-                     (helm-rgfd--tool (helm-rgfd--search-tool search))))
-               (added
-                (with-current-buffer buf
-                  (let ((start (point-max)))
-                    (goto-char start)
-                    (insert output)
-                    (helm-rgfd--count-separators sep start (point-max))))))
-          (when (> added 0)
-            (cl-incf (helm-rgfd--search-count search) added)
-            (when (null (helm-rgfd--search-first-time search))
-              (setf (helm-rgfd--search-first-time search) (float-time))))
-          (when (helm-rgfd--overflow-p search buf)
-            (helm-rgfd--stop-search search 'overflow)
-            (setf (helm-rgfd--search-end-time search) (float-time)))
-          (helm-rgfd--schedule-refresh session))))))
+        (with-current-buffer buf
+          (goto-char (point-max))
+          (insert output)
+          (when (eq (process-buffer proc) buf)
+            (set-marker (process-mark proc) (point-max))))
+        (helm-rgfd--poll-buffer search)
+        (when (and (> (helm-rgfd--search-count search) 0)
+                   (eq (helm-rgfd--search-status search) 'running)
+                   (eq (process-buffer proc) buf))
+          (set-process-filter proc nil)
+          (helm-rgfd--ensure-monitor session))
+        (helm-rgfd--schedule-refresh session)))))
 
 (defun helm-rgfd--sentinel (session search proc _event)
   "Process sentinel for PROC of SEARCH in SESSION."
@@ -1073,6 +1124,11 @@ SEARCH's data buffer."
     (setf (helm-rgfd--search-process search) nil
           (helm-rgfd--search-stderr-process search) nil)
     (when (eq (helm-rgfd--search-status search) 'running)
+      (helm-rgfd--poll-buffer search)
+      (when (eq (helm-rgfd--search-status search) 'overflow)
+        (setf (helm-rgfd--session-dirty session) t)
+        (helm-rgfd--schedule-refresh session)))
+    (when (eq (helm-rgfd--search-status search) 'running)
       (let* ((buf (helm-rgfd--search-buffer search))
              (tool (helm-rgfd--tool (helm-rgfd--search-tool search)))
              (sep (helm-rgfd--tool-separator tool)))
@@ -1082,6 +1138,7 @@ SEARCH's data buffer."
             (unless (eq (char-before (point-max)) (aref sep 0))
               (goto-char (point-max))
               (insert sep)
+              (setf (helm-rgfd--search-counted-pos search) (point-max))
               (cl-incf (helm-rgfd--search-count search))
               (when (null (helm-rgfd--search-first-time search))
                 (setf (helm-rgfd--search-first-time search) (float-time))))))
@@ -1143,7 +1200,7 @@ until the new one has results."
                        (setf (helm-rgfd--search-stderr-process search) stderr)
                        (make-process
                         :name (format "helm-rgfd-%s" name)
-                        :buffer nil
+                        :buffer buf
                         :command (cons program args)
                         :connection-type 'pipe
                         :noquery t
@@ -1211,12 +1268,15 @@ When KILL-BUFFERS is non-nil, also kill each search's buffer."
            (helm-rgfd--all-searches session)))
 
 (defun helm-rgfd--session-stop (session)
-  "End SESSION: stop its processes, kill its buffers and cancel its timer."
+  "End SESSION: stop its processes, kill its buffers and cancel its timers."
   (setf (helm-rgfd--session-active session) nil)
   (helm-rgfd--stop-searches session nil t)
   (when (timerp (helm-rgfd--session-timer session))
     (cancel-timer (helm-rgfd--session-timer session)))
-  (setf (helm-rgfd--session-timer session) nil))
+  (setf (helm-rgfd--session-timer session) nil)
+  (when (timerp (helm-rgfd--session-monitor-timer session))
+    (cancel-timer (helm-rgfd--session-monitor-timer session)))
+  (setf (helm-rgfd--session-monitor-timer session) nil))
 
 (defun helm-rgfd--kill-previews (session)
   "Kill the preview buffers of SESSION that are no longer needed."

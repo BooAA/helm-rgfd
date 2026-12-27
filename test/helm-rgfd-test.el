@@ -878,6 +878,11 @@ Return all final parsed candidates."
             (should (= (length rg-cands) 1))
             (should (equal (nth 1 (cdr (car rg-cands))) 1))
             (should (= (nth 2 (cdr (car rg-cands))) 8))
+            ;; Narrowing on non-UTF-8 content preserves exact file byte column (8, not 10).
+            (helm-rgfd--set-pattern session "needle h")
+            (helm-rgfd-test--wait session)
+            (should (helm-rgfd--search-narrowed (helm-rgfd--search-of session 'rg)))
+            (should (= (nth 2 (cdr (car (helm-rgfd-test--all session 'rg)))) 8))
             (let (buf)
               (unwind-protect
                   (save-window-excursion
