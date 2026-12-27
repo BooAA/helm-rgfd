@@ -6,7 +6,7 @@ as you type, in one [helm](https://github.com/emacs-helm/helm) session:
 
 ```
 rg/fd: render
-Content (rg) in ~/src/project/  [128]
+Content (rg) in ~/src/project/  [1,248, 1-100]
   ui/view.cc:120:  void RenderFrame(const Frame& frame) {
   ...
 Files (fd)  [42]
@@ -16,10 +16,12 @@ Files (fd)  [42]
 
 - Both tools run as asynchronous processes in the project root
   (`project-current`), or in `default-directory` outside a project.
-- Emacs stays responsive on very large trees: searches are debounced, the
-  previous rg/fd processes are killed as soon as the input changes, each tool
-  is stopped once it has produced enough results, and results are displayed
-  while they stream in.
+- Complete results for large match counts: output is collected into a hidden
+  buffer per search without per-line Lisp parsing, sorted asynchronously in
+  deterministic order, and displayed a page at a time so Emacs stays
+  responsive while every match remains reachable by paging.
+- A single high memory-safety limit stops runaway queries and shows a clear
+  warning in the source header; results are never silently truncated.
 - `.gitignore` & co. and hidden files are respected; with `C-u` they are
   searched too.
 
@@ -30,6 +32,9 @@ Files (fd)  [42]
   both names are detected (`fdfind` first, because `fd` can be an unrelated
   program there). If only one of the tools is installed, helm-rgfd works with
   that one.
+- GNU `sort` in `exec-path` (optional; used asynchronously for deterministic
+  result order. When absent, complete results are still shown with an
+  `unsorted` indicator).
 
 ## Installation
 
@@ -69,23 +74,32 @@ smart case) and to `fd` (a regexp on the base name, smart case).
 | `RET` | go to the file at the matching line and column | open the file |
 | `C-j` | preview the match (helm stays open) | preview the file |
 | `C-c o` | go to the match in another window | open in another window |
-| `C-c +` | show all collected results (when `helm-rgfd-display-limit` is set) | same |
+| `C-n` / `C-p` / `C-v` / `M-v` | navigate; slides the page automatically near an edge | same |
+| `M->` / `C-c >` | jump to the last match of the current source | same |
+| `M-<` / `C-c <` | jump to the first match | same |
 | `TAB` | action menu | action menu |
 | `C-o` | next source | next source |
 
-Marked candidates (`C-SPC`, `M-a`) are all opened. `C-u M-x helm-rgfd`
-includes hidden and ignored files. `M-x helm-rgfd-in-directory` searches a
-directory you choose instead of the project root.
+Marked candidates (`C-SPC`, `M-a`) are all opened, including candidates
+marked across different pages. `C-u M-x helm-rgfd` includes hidden and
+ignored files. `M-x helm-rgfd-in-directory` searches a directory you choose
+instead of the project root.
 
-Each source header shows the search state: `123...` while running, `123`
-when done (sorted by file and line), `first 1000` when the tool was stopped
-at its limit (refine the pattern), and `, N shown` when
-`helm-rgfd-display-limit` hides some. Errors (for example an
-invalid regexp) are shown in the echo area.
+Each source header shows the true running total and state:
 
-When you extend the pattern of a finished search (`uniqtok` → `uniqtok_5`)
-and both patterns are plain strings, the new results are computed from the
-previous ones in Emacs, without running rg and fd again.
+- `12,345...` while collecting;
+- `12,345, sorting...` while sorting finished results;
+- `12,345` when complete (sorted by file and line; `12,345, unsorted` if
+  external `sort` is unavailable);
+- `, 1-100` (or the current range) when results span multiple pages;
+- `2,000,000+ — too many matches, refine your pattern` if a search exceeds
+  the memory-safety limit.
+
+Errors (for example an invalid regexp) are shown in the echo area.
+
+When you extend the pattern of a small finished search (`uniqtok` →
+`uniqtok_5`) and both patterns are plain strings, the new results are
+computed from the previous ones in Emacs without running rg and fd again.
 
 ## Customization
 
@@ -98,15 +112,16 @@ previous ones in Emacs, without running rg and fd again.
 | `helm-rgfd-rg-extra-args` | `nil` | extra rg arguments, e.g. `("--type" "cpp")` |
 | `helm-rgfd-fd-extra-args` | `nil` | extra fd arguments, e.g. `("--full-path")` |
 | `helm-rgfd-tools` | `(rg fd)` | which searches to show, in order |
-| `helm-rgfd-rg-limit` / `helm-rgfd-fd-limit` | 1000 / 500 | results collected per pattern |
-| `helm-rgfd-display-limit` | `nil` | if set, results shown per source (`C-c +` shows all) |
-| `helm-rgfd-narrow` | `t` | narrow finished results instead of searching again |
+| `helm-rgfd-max-matches` | `2000000` | safety limit on matches per tool (`nil` for none) |
+| `helm-rgfd-max-output-bytes` | `512 MiB` | safety limit on raw output bytes per tool (`nil` for none) |
+| `helm-rgfd-page-size` | `nil` | candidates per page (`nil` = `max(2 × height, 100)`) |
+| `helm-rgfd-narrow` | `t` | narrow small finished results instead of searching again |
 | `helm-rgfd-allow-mouse` | `nil` | `helm-allow-mouse` in the session (costs render time) |
-| `helm-rgfd-min-input-length` | 2 | characters before searching |
-| `helm-rgfd-input-idle-delay` | 0.1 | idle seconds before a new search |
-| `helm-rgfd-refresh-interval` | 0.15 | seconds between redisplays while streaming |
-| `helm-rgfd-first-refresh-delay` | 0.01 | delay before showing the first results |
-| `helm-rgfd-max-columns` | 300 | longer lines are shown truncated |
+| `helm-rgfd-min-input-length` | `2` | characters before searching |
+| `helm-rgfd-input-idle-delay` | `0.1` | idle seconds before a new search |
+| `helm-rgfd-refresh-interval` | `0.15` | seconds between redisplays while streaming |
+| `helm-rgfd-first-refresh-delay` | `0.01` | delay before showing the first results |
+| `helm-rgfd-max-columns` | `300` | longer lines are shown truncated |
 | `helm-rgfd-use-project` | `t` | search from the project root |
 | `helm-rgfd-kill-preview-buffers` | `t` | kill buffers opened only for a preview |
 
@@ -116,15 +131,17 @@ that change rg's output format there may confuse helm-rgfd; add
 
 ## How it works
 
-helm-rgfd runs rg and fd itself, parses their output into capped lists, and
-shows them through ordinary helm sources that it refreshes while results
-arrive (helm's asynchronous sources are not designed to be combined in one
-session). The design notes are in [docs/DESIGN.md](docs/DESIGN.md).
+helm-rgfd runs rg and fd itself, collects their raw output into a hidden
+unibyte buffer per search (switching to Emacs's native C buffer insertion
+after the first chunk), sorts finished results asynchronously with external
+`sort`, and feeds only the active page of parsed candidates to ordinary helm
+sources. The design notes are in [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Development
 
 ```sh
 make test EMACS=/path/to/emacs HELM_LOAD_PATH=/path/to/helm:/path/to/helm-core:/path/to/async:/path/to/wfnames
+make fuzz ...               # randomized differential fuzzer against direct rg/fd
 make test-interactive ...   # real helm sessions on a private Xvfb display (needs Xvfb, xdotool)
 make bench ...              # responsiveness measurements on a generated tree
 ```

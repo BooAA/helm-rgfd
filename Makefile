@@ -14,7 +14,7 @@ TMPHOME := $(shell mktemp -d -u /tmp/helm-rgfd-home.XXXXXX)
 LOADPATH_ARGS := $(foreach d,$(subst :, ,$(HELM_LOAD_PATH)),-L $(d))
 BATCH = HOME=$(TMPHOME) $(EMACS) -Q --batch -L . $(LOADPATH_ARGS)
 
-.PHONY: all compile checkdoc unit test test-interactive bench tree clean
+.PHONY: all compile checkdoc unit fuzz test test-interactive bench tree clean
 
 all: test
 
@@ -32,6 +32,11 @@ checkdoc:
 unit: compile
 	@mkdir -p $(TMPHOME)
 	$(BATCH) -l ert -l test/helm-rgfd-test.el -f ert-run-tests-batch-and-exit
+	@rm -rf $(TMPHOME)
+
+fuzz: compile
+	@mkdir -p $(TMPHOME)
+	$(BATCH) -l test/fuzz-batch.el --eval '(helm-rgfd-fuzz-run 1000 42)'
 	@rm -rf $(TMPHOME)
 
 test: compile checkdoc unit

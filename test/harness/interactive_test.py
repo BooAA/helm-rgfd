@@ -254,6 +254,27 @@ class TestSession(Base):
         snap = self.s.snapshot()
         self.assertIn("3, 1-2", headers(snap)[0])
 
+    def test_resume_and_page_without_editing(self):
+        self.s.rpc("(setq helm-rgfd-page-size 2)")
+        self.search("paint")
+        self.s.key("ctrl+g")
+        time.sleep(0.3)
+        self.s.key("alt+x")
+        time.sleep(0.2)
+        self.s.type("helm-resume", delay=0.01)
+        self.s.key("Return")
+        self.assertTrue(wait_for(lambda: self.s.snapshot()["alive"]))
+        self.settle()
+        # Without editing the pattern, C-c > must jump to the last match.
+        self.s.key("ctrl+c")
+        self.s.key("greater")
+        time.sleep(0.4)
+        snap = self.s.snapshot()
+        self.assertIn("3, 2-3", headers(snap)[0])
+        self.s.key("ctrl+g")
+        time.sleep(0.3)
+        self.assertEqual(self.s.children(), [])
+
     def test_quit_leaves_no_process(self):
         self.s.launch()
         time.sleep(0.5)

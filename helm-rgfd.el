@@ -1066,7 +1066,8 @@ Return non-nil if new bytes were seen."
 
 (defun helm-rgfd--monitor (session)
   "Poll running search buffers of SESSION and stop when none are running."
-  (let ((running nil)
+  (let ((inhibit-quit t)
+        (running nil)
         (changed nil))
     (when (helm-rgfd--session-active session)
       (dolist (search (helm-rgfd--all-searches session))
@@ -1094,22 +1095,23 @@ Return non-nil if new bytes were seen."
 After the first complete record arrives, switches PROC to native
 C buffer insertion (nil filter) to avoid per-chunk Lisp string
 allocation during large floods."
-  (when (and (eq proc (helm-rgfd--search-process search))
-             (eq (helm-rgfd--search-status search) 'running))
-    (let ((buf (helm-rgfd--search-buffer search)))
-      (when (buffer-live-p buf)
-        (with-current-buffer buf
-          (goto-char (point-max))
-          (insert output)
-          (when (eq (process-buffer proc) buf)
-            (set-marker (process-mark proc) (point-max))))
-        (helm-rgfd--poll-buffer search)
-        (when (and (> (helm-rgfd--search-count search) 0)
-                   (eq (helm-rgfd--search-status search) 'running)
-                   (eq (process-buffer proc) buf))
-          (set-process-filter proc nil)
-          (helm-rgfd--ensure-monitor session))
-        (helm-rgfd--schedule-refresh session)))))
+  (let ((inhibit-quit t))
+    (when (and (eq proc (helm-rgfd--search-process search))
+               (eq (helm-rgfd--search-status search) 'running))
+      (let ((buf (helm-rgfd--search-buffer search)))
+        (when (buffer-live-p buf)
+          (with-current-buffer buf
+            (goto-char (point-max))
+            (insert output)
+            (when (eq (process-buffer proc) buf)
+              (set-marker (process-mark proc) (point-max))))
+          (helm-rgfd--poll-buffer search)
+          (when (and (> (helm-rgfd--search-count search) 0)
+                     (eq (helm-rgfd--search-status search) 'running)
+                     (eq (process-buffer proc) buf))
+            (set-process-filter proc nil)
+            (helm-rgfd--ensure-monitor session))
+          (helm-rgfd--schedule-refresh session))))))
 
 (defun helm-rgfd--sentinel (session search proc _event)
   "Process sentinel for PROC of SEARCH in SESSION."
@@ -1864,6 +1866,34 @@ HIDDEN non-nil means include hidden and ignored files."
      :root root :hidden hidden :programs programs
      :tools (mapcar #'car programs))))
 
+(defun helm-rgfd--minibuffer-setup ()
+  "Configure the helm minibuffer for a `helm-rgfd' session or `helm-resume'.
+Installs the buffer-local `post-command-hook', prevents async
+`C-g' quit during streaming output (matching `helm-source-async'),
+and restarts searches whose buffers were freed on quit."
+  (when (and (equal helm-buffer helm-rgfd-buffer)
+             (get-buffer helm-buffer))
+    (let ((session (assoc-default 'helm-rgfd-session
+                                  (car (buffer-local-value
+                                        'helm-sources
+                                        (get-buffer helm-buffer))))))
+      (when (helm-rgfd--session-p session)
+        ;; Match `helm-read-from-minibuffer' for async sources: inside its
+        ;; dynamic `inhibit-quit' binding, keep C-g delivered as a key event
+        ;; to `helm-keyboard-quit' rather than an async quit during floods.
+        (setq inhibit-quit t)
+        (unless (helm-rgfd--session-active session)
+          (setf (helm-rgfd--session-active session) t)
+          (when (and (helm-rgfd--search-restartable-p session)
+                     (helm-rgfd--session-pattern session))
+            (helm-rgfd--set-pattern session
+                                    (helm-rgfd--session-pattern session))))
+        (add-hook 'post-command-hook
+                  (lambda () (helm-rgfd--on-input session))
+                  nil t)))))
+
+(add-hook 'helm-minibuffer-set-up-hook #'helm-rgfd--minibuffer-setup)
+
 (defun helm-rgfd--run (root hidden &optional input)
   "Run a `helm-rgfd' session searching ROOT.
 HIDDEN non-nil means include hidden and ignored files.  INPUT is
@@ -1883,17 +1913,12 @@ the initial pattern."
     (helm-set-local-variable 'helm-input-idle-delay helm-rgfd-input-idle-delay
                              'helm-allow-mouse helm-rgfd-allow-mouse)
     (unwind-protect
-        (minibuffer-with-setup-hook
-            (lambda ()
-              (add-hook 'post-command-hook
-                        (lambda () (helm-rgfd--on-input session))
-                        nil t))
-          (let ((default-directory root))
-            (helm :sources sources
-                  :buffer helm-rgfd-buffer
-                  :prompt (if hidden "rg/fd (all files): " "rg/fd: ")
-                  :input input
-                  :truncate-lines t)))
+        (let ((default-directory root))
+          (helm :sources sources
+                :buffer helm-rgfd-buffer
+                :prompt (if hidden "rg/fd (all files): " "rg/fd: ")
+                :input input
+                :truncate-lines t))
       (helm-rgfd--session-stop session)
       (helm-rgfd--kill-previews session))))
 
