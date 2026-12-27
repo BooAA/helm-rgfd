@@ -106,15 +106,17 @@ The CPU profile of the GUI session agrees: 63% of the time inside
   unsupported. Tweaks (mouse off, undo off) still leave 60+ ms per burst in
   batch and do not fix ordering.
 - **(b) One process driver, plain sync sources for display.** **Chosen.**
-  helm-rgfd runs rg and fd itself, collects their raw output into a hidden
-  unibyte buffer per search (switching to Emacs's native C buffer insertion
-  after the first chunk), sorts finished results asynchronously with external
-  `sort`, and feeds only the active page of parsed candidates to ordinary sync
-  helm sources (`:match-dynamic t`, `:volatile t`). Helm renders them the
-  normal way — erase and insert sequentially at the end of the buffer, the
-  fast path — in a fixed order (Content, then Files). A throttled timer asks
-  helm to re-render (or updates only header overlays when the active page is
-  unchanged) while results stream in.
+  helm-rgfd runs rg and fd itself, collects their raw output into a temporary
+  file per search under `temporary-file-directory` (with a hidden unibyte
+  buffer fallback when POSIX `sh` is unavailable), indexes records in 512 KiB
+  yielding chunks with a 1024-record byte-offset stride index, sorts finished
+  results asynchronously with external `sort -o`, and feeds only the active
+  page of parsed candidates to ordinary sync helm sources (`:match-dynamic t`,
+  `:volatile t`). Helm renders them the normal way — erase and insert
+  sequentially at the end of the buffer, the fast path — in a fixed order
+  (Content, then Files). A throttled timer asks helm to re-render (or updates
+  only header overlays when the active page is unchanged) while results
+  stream in.
 - **(c) Native code** — either a dynamic module (B) or an external helper
   binary (C). Both were built as prototypes and measured against (b): see
   section 3.1. For v0.4 (500k–1M+ matches), we also measured every remaining
@@ -162,38 +164,38 @@ The CPU profile of the GUI session agrees: 63% of the time inside
   (checked once per program), `--max-buffer-time=0`: by default fd holds
   results back for up to 100 ms to sort them, which delayed the Files source
   by ~80 ms (section 3.1).
-- **Collection without per-line Lisp cost.** Each search owns a hidden
-  unibyte buffer (`" *helm-rgfd-<tool>*"`, `buffer-undo-list t`, `:coding
-  'binary`). The first output chunk runs a tiny Lisp filter to insert the
-  chunk, count its separators, and schedule the first refresh after 10 ms; it
-  then switches the process filter to `nil` (`set-process-filter`), so all
-  subsequent chunks are inserted directly into the buffer's C gap buffer
-  without allocating per-chunk Lisp strings. A 50 ms monitor timer counts
-  newly arrived separators (`count-lines` for `rg`, `search-forward "\0"` for
-  `fd`) over only the new region and checks the safety limit.
+- **Collection without per-line Lisp cost or redisplay storms.** Each search
+  writes raw tool output to a temporary file under `temporary-file-directory`
+  (falling back to a hidden unibyte buffer when POSIX `sh` is unavailable),
+  avoiding Emacs's per-chunk `redisplay_preserve_echo_area` overhead on piped
+  output (section 3.6). A monitor timer (5 ms until the first match arrives,
+  then 50 ms) scans newly written bytes in 512 KiB chunks (~0.85 ms per tick
+  using `forward-line`), maintaining a 1024-record byte-offset stride index
+  and checking the safety limits.
 - **Safety limit (memory only).** Instead of small per-tool caps that
   silently drop matches on common queries, a single high safety limit
   (`helm-rgfd-max-matches` 2,000,000, `helm-rgfd-max-output-bytes` 512 MiB)
-  protects Emacs memory. If a tool exceeds it, the tool is stopped and the
-  source header shows a prominent warning (`too many matches, refine your
-  pattern`) using `helm-rgfd-warning`.
+  protects memory. If a tool exceeds it, the tool is stopped and the source
+  header shows a prominent warning (`too many matches, refine your pattern`)
+  using `helm-rgfd-warning`.
 - **Deterministic asynchronous sorting.** Parallel `rg` and `fd` print in
   non-deterministic order, and `rg --sort path` is 7–10× slower (single
   threaded; section 3.4). In-Emacs `sort-lines` blocks the main thread for
   seconds on 500k lines. Instead, once a tool exits normally with > 1 match,
-  the buffer is written to a temporary file in 8 MiB chunks via a zero-delay
-  timer (~4 ms per tick, yielding to input) and sorted asynchronously by
-  external GNU `sort` (`LC_ALL=C sort -s -t '\0' -k1,1` for `rg`, `LC_ALL=C
-  sort -z` for `fd`) into a fresh unibyte buffer. While sorting runs, the
-  header shows `sorting...`; when it finishes, the sorted buffer swaps in
-  while preserving the selected candidate. If GNU `sort` is absent or fails,
-  the complete unsorted results remain usable with an explicit `unsorted`
-  header state.
-- **Buffer hygiene & cleanup.** Replaced search buffers are killed
-  immediately once narrowing and previous-page snapshots complete. The
-  sources' `cleanup` functions and an `unwind-protect` around the helm call
-  stop all processes, cancel all timers, remove sort temp files and kill all
-  hidden buffers however the session ends.
+  external GNU `sort` sorts the output file directly to a fresh temporary
+  file (`LC_ALL=C sort -s -t '\0' -k1,1 -o sorted raw` for `rg`, `LC_ALL=C
+  sort -z -o sorted raw` for `fd`), with zero pipe traffic into Emacs. While
+  sorting and chunked post-sort indexing run, the header shows `sorting...`
+  and the unsorted file stays readable; when ready, the sorted file swaps in
+  atomically while preserving the selected candidate. If GNU `sort` is absent
+  or fails, the complete unsorted results remain usable with an explicit
+  `unsorted` header state.
+- **Hygiene & cleanup.** Replaced search files (and fallback buffers) are
+  freed immediately once narrowing and previous-page snapshots complete.
+  Pipelines are terminated by process group (`signal-process` on `(- pid)`)
+  so stopping a search kills every stage atomically. The sources' `cleanup` functions and
+  an `unwind-protect` around the helm call stop all processes, cancel all
+  timers, and delete all temporary files however the session ends.
 
 ### 2.3 Display and paging
 
@@ -226,24 +228,63 @@ The CPU profile of the GUI session agrees: 63% of the time inside
 - `helm-allow-mouse` is off in the session by default
   (`helm-rgfd-allow-mouse`).
 
-### 2.4 Incremental narrowing
+### 2.4 Multi-term matching and incremental narrowing
 
-When the new pattern contains the previous one, both are printable ASCII
-without regexp operators, the previous search of a tool exited normally (not
-stopped, not overflowed, not still sorting) and is below the synchronous
-size threshold (`<= 5,000` records and `<= 1 MiB`), and the tool has no extra
-arguments (nor, for rg, a ripgrep config file), the new results are computed
-from the previous buffer in Emacs (< 5 ms): same smart-case rule as rg/fd,
-match spans and on-disk byte column recomputed (via `encode-coding-string` so
-non-UTF-8 raw bytes keep exact byte columns), fd matching on the base name.
-Above the threshold, rg/fd re-run asynchronously so the main thread never
-blocks. rg results are not narrowed if a previous line was truncated by
-`--max-columns`.
+Whitespace separates terms. By default (`helm-rgfd-match-style` = `any-order`),
+a line or file name matches if it contains all positive terms in any order and
+none of the `!term` negated terms; `ordered` requires positive terms in input
+order (`C-c m` toggles the active session). `\ ` inserts a literal space, `\!`
+at the start of a term inserts a literal `!`, a bare `!` is ignored while
+typing, and each term uses independent smart-case.
+
+- **Single-term fast path:** when input parses to one positive term and no
+  negations, `rg` and `fd` run identically to single-pattern mode (Rust regex,
+  native `--color=always` SGR spans and `--column`), with zero overhead on
+  single-term floods.
+- **Content (`rg`) multi-term:** uses a single `rg --pcre2` process with
+  `^`-anchored non-greedy lookaheads (`^(?=.*?(?i:t1))(?=.*?(?-i:T2))(?!.*?(?i:n1))`,
+  positive terms ordered longest-first; in `ordered` mode,
+  `^(?=.*?(?i:t1).*?(?-i:T2))`). Anchoring with `^` is essential: unanchored
+  PCRE2 lookaheads exhibit $O(L^2)$ backtracking on 1 MB minified lines
+  (>2 min), whereas `^` + `.*?` finishes in 13–26 ms and runs 2.3×–3.4× faster
+  than piped `rg | rg` (389 ms vs 910 ms on `render alpha`, 341 ms vs 1147 ms
+  on skewed `u uniqtok_1999`), while avoiding ANSI-code corruption, path
+  leakage, and `--max-columns` truncation drops. Unbalanced parentheses/brackets
+  are rejected per term before joining to prevent cross-term paren injection.
+  Positive-term highlighting and first-match byte column are computed lazily on
+  the visible ~100-line page only (< 0.2 ms).
+- **Files (`fd`) relative full-path & multi-term:** `fd --full-path` matches
+  against the absolute path (including parent directories above the project
+  root). To match strictly against the **relative** path (without `./` or
+  parent directories) in both single-term and multi-term modes, `fd` pre-filters
+  with `--full-path --strip-cwd-prefix` (using `""` when anchored with `^`/`\A`)
+  and pipes NUL-delimited relative paths into `rg -a --color=never --null-data`
+  (single-term `--smart-case`, multi-term `--pcre2`), terminated by process
+  group on cancellation so no stage or temp file can linger.
+- **Rejected — fuzzy/flex matching:** character-subsequence flex scoring in
+  Emacs over 90k–220k file names blocked the main thread for 62–358 ms (and
+  334 ms–4+ s on 100k–1M content lines) and broke streaming and deterministic
+  order; omitted.
+- **Incremental narrowing:** when the new pattern refines the previous one in
+  the same `match-style`, all terms are printable ASCII literals, the previous
+  search of a tool exited normally below the synchronous size threshold
+  (`<= 5,000` records and `<= 1 MiB`), and the tool has no extra arguments
+  (nor, for rg, a ripgrep config file), the new results are computed from the
+  previous output in Emacs (< 5 ms): same per-term smart-case rule as rg/fd,
+  match spans and on-disk byte column recomputed (via `encode-coding-string` so
+  non-UTF-8 raw bytes keep exact byte columns), fd matching on the relative
+  path. Above the threshold, rg/fd re-run asynchronously so the main thread
+  never blocks. rg results are not narrowed if a previous line was truncated
+  by `--max-columns`.
 
 Known limitation: `rg` emits literal newlines inside file names that contain
 `\n` in its line-oriented output, so such file names split across lines in
 `rg` (whereas `fd --print0` handles them cleanly; display replaces `\n` with
 `\n` text while keeping the exact path as the real value).
+
+For large searches, a tmpfs `temporary-file-directory` (the default `/tmp` on
+modern Linux distributions) is recommended so temporary output and sort files
+stay in memory without disk writeback.
 
 ### 2.5 Actions
 
@@ -356,35 +397,54 @@ Raising `read-process-output-max` above the 64 KiB default (tested at 128 KiB,
 (e.g. 50–74 ms at 1 MiB due to larger single-read buffer growth and GC
 pauses), so the default 64 KiB is kept.
 
-### 3.6 Current version (v0.4.0)
+### 3.6 v0.5 optimizations: session GC headroom & file-backed output
 
-Medians of 3 runs on an idle host (`cpu_busy` 6.0% before batch):
+Profiling v0.4.1 on heavy floods (`return`, `static`, `re`) revealed two
+remaining bottlenecks:
 
-220k generated tree:
+1. **Automatic GC pauses during floods:** `helm-rgfd--with-gc-headroom` only
+   wrapped `helm-update`, leaving ~30 automatic 10–13 ms GCs during a flood.
+   Binding `gc-cons-threshold` (≥ 64 MiB) and `gc-cons-percentage` (≥ 0.5)
+   around the `helm` call in `helm-rgfd--run` (automatically restored on
+   exit) eliminated automatic GCs during searches (`kernel return` input lag
+   p95 19.0 → 13.4 ms, p = 0.036; `kernel static` 18.6 → 12.9 ms, p = 0.012;
+   `220k re` 16.3 → 13.6 ms, p = 0.037; 5-pair interleaved A/B).
+2. **Redisplay storms from piped process output:** Emacs's `process.c` calls
+   `redisplay_preserve_echo_area` after every 64 KiB `read_process_output`
+   chunk, even into an invisible buffer, causing 4,300–5,300 wasted
+   redisplays per flood (85–88% of Emacs CPU, 3.7–4.0 s) and ~160 MB peak
+   RSS. Redirecting `rg`/`fd` stdout to a temporary file under
+   `temporary-file-directory`, sorting directly with `sort -o`, and indexing
+   in 512 KiB yielding chunks with `forward-line` (~0.85 ms per chunk) and a
+   1024-record byte-offset stride index eliminated the redisplay storm:
 
-| scenario | timer lateness max ms | input lag p95 / max ms | first results ms (Content / Files) | GC n / max ms |
-|---|---|---|---|---|
-| `flood1` (`e`, 30 C-n) | 20.2 | 15.6 / 17.8 | 139.5 / 139.5 | 33 / 13.6 |
-| `flood2` (`re`, 30 C-n) | 12.5 | 18.6 / 23.9 | 135.6 / 135.6 | 36 / 13.0 |
-| `typical` (`render`, 498k rg / 9.2k fd) | 15.1 | 3.4 / 3.4 | 132.7 / 132.7 | 27 / 12.4 |
-| `sparse` (`uniqtok_1999`) | 10.4 | 3.3 / 3.4 | 637.2 / – | 2 / 12.2 |
-| `extend` (`uniqtok_1999_5`, narrowed) | 11.7 | 3.9 / 4.2 | 112.0 / – | 3 / 11.8 |
-| `names` (`kilo_token`) | 6.2 | 3.5 / 3.5 | – / 120.1 | 1 / 12.4 |
+| scenario (5-pair interleaved A/B, idle host 7.5% CPU) | input lag p95 / max ms | first rg ms | Emacs CPU s | peak RSS MB | GC n |
+|---|---|---|---|---|---|
+| kernel `e` (2M limit, 30 C-n) | **10.6 / 15.6** (-26% p95) | 119.6 | **0.31** (-92%) | **70.5** (-57%) | 0 |
+| kernel `return` (1.4M, 20 C-n) | **12.6 / 14.2** (-16% p95) | 117.9 | **0.67** (-82%) | **72.4** (-55%) | 0 |
+| kernel `static` (958k, 30 C-n) | **13.4 / 16.0** | **117.1** | **0.63** (-84%) | **72.5** (-55%) | 0 |
+| 220k `re` (30 C-n) | **11.8 / 13.5** (-11% p95) | **110.1** (-9%) | **0.70** (-83%) | **73.1** (-56%) | 0 |
+| 220k `e` (30 C-n) | **11.8 / 14.5** (-19% p95) | **111.5** (-8%) | **0.50** (-88%) | **72.3** (-52%) | 0 |
+| kernel `kswapd` (591 rg) | **3.3 / 3.3** | 125.3 | **0.10** (-57%) | 68.7 | 0 |
+| 220k `rapid30` (30 keys/s) | **3.9 / 4.3** | – | 0.13 | 67.3 | 0 |
 
-Linux kernel tree (~90k files):
-
-| scenario | timer lateness max ms | input lag p95 / max ms | first results ms (Content / Files) | GC max ms |
-|---|---|---|---|---|
-| `e` (flood, 2M safety limit, 30 C-n) | 14.3 | 15.4 / 21.7 | 130.4 / 130.4 | 13.4 |
-| `static` (957,883 rg / 119 fd, 30 C-n) | 14.3 | 16.1 / 25.4 | 120.4 / 120.4 | 12.2 |
-| `return` (1,399,285 rg / 46 fd, 20 C-n) | 12.5 | 22.0 / 29.0 | 120.0 / 120.0 | 11.6 |
-| `kswapd` (591 rg) | 13.7 | 3.4 / 3.4 | 118.2 / – | 12.9 |
+Rejected in v0.5 measurements:
+- **4 MiB file-scan chunks with `search-forward`:** blocked 14–24 ms per
+  tick (regressed input p95 to 20–22 ms); replaced by 512 KiB +
+  `forward-line` (0.85 ms/tick).
+- **`rg --mmap`:** 3.3×–9.9× slower on the 220k tree (2938 ms vs 878 ms on
+  `render`; 2662 ms vs 268 ms on sparse).
+- **Persistent search server / warm process pool:** direct `rg`/`fd` spawn
+  cost is 1.1–1.25 ms (`sh -c exec` adds 0.85 ms), so < 2 ms potential gain
+  does not justify the complexity.
+- **Custom `rg`/`fd`/`sort` thread/buffer overrides:** defaults are optimal
+  on the 220k tree (`sort` 151.5 ms for 498k lines; `-S 64M` spills to
+  273.9 ms).
 
 All complete queries report exact totals matching direct `rg | wc -l` and
-`fd | wc -l`, and `C-c >` / `M->` jumps directly to the exact last match in
-sorted order; `e` on the kernel tree (29.6M matches / 4.9 GB) hits the 2M
-safety limit cleanly with a prominent warning header while `fd` completes
-with its exact 51,599 count.
+`fd --full-path | wc -l`, and `C-c >` / `M->` jumps directly to the exact
+last match in sorted order; `e` on the kernel tree hits the 2M safety limit
+cleanly with a prominent warning header.
 
 ## 4. Reproducing
 

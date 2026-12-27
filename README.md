@@ -16,10 +16,12 @@ Files (fd)  [42]
 
 - Both tools run as asynchronous processes in the project root
   (`project-current`), or in `default-directory` outside a project.
-- Complete results for large match counts: output is collected into a hidden
-  buffer per search without per-line Lisp parsing, sorted asynchronously in
-  deterministic order, and displayed a page at a time so Emacs stays
-  responsive while every match remains reachable by paging.
+- Complete results for large match counts: output is collected into a
+  temporary file per search (under `temporary-file-directory`; a tmpfs
+  directory is recommended for large searches), indexed incrementally without
+  holding raw output in Emacs memory, sorted asynchronously in deterministic
+  order, and displayed a page at a time so Emacs stays responsive while every
+  match remains reachable by paging.
 - A single high memory-safety limit stops runaway queries and shows a clear
   warning in the source header; results are never silently truncated.
 - `.gitignore` & co. and hidden files are respected; with `C-u` they are
@@ -66,14 +68,35 @@ From a local clone:
 ## Usage
 
 `M-x helm-rgfd` and start typing (at least `helm-rgfd-min-input-length`
-characters, 2 by default). The pattern is passed as is to `rg` (a regexp,
-smart case) and to `fd` (a regexp on the base name, smart case).
+characters, 2 by default).
+
+### Patterns and multi-term matching
+
+Whitespace separates terms. By default (`helm-rgfd-match-style` =
+`any-order`), a line or file name matches when it contains all positive terms
+in any order, and none of the negated terms:
+
+- `render alpha` — matches lines (or full relative file paths) containing both
+  `render` and `alpha` in either order.
+- `render !test` — matches lines (or paths) containing `render` and not
+  containing `test`. A bare `!` is ignored while you type the term after it.
+- `foo\ bar` — `\ ` matches a literal space (strict phrase).
+- `\!render` — `\!` at the start of a term matches a literal `!`.
+- Each term is a regular expression with independent smart-case (case-sensitive
+  only when that term contains an uppercase letter).
+- Single-term input (no unescaped spaces or leading `!`) is passed directly to
+  `rg` and `fd`. File-name search (`fd`) matches the whole relative path
+  (`--full-path`).
+- Press `C-c m` (`helm-rgfd-toggle-match-style`) to switch the current session
+  between `any-order` and `ordered` (where spaces require terms to appear in
+  the order typed, showing `[ordered]` in the header).
 
 | Key | In "Content (rg)" | In "Files (fd)" |
 |---|---|---|
 | `RET` | go to the file at the matching line and column | open the file |
 | `C-j` | preview the match (helm stays open) | preview the file |
 | `C-c o` | go to the match in another window | open in another window |
+| `C-c m` | toggle `any-order` / `ordered` multi-term matching | same |
 | `C-n` / `C-p` / `C-v` / `M-v` | navigate; slides the page automatically near an edge | same |
 | `M->` / `C-c >` | jump to the last match of the current source | same |
 | `M-<` / `C-c <` | jump to the first match | same |
@@ -111,8 +134,9 @@ computed from the previous ones in Emacs without running rg and fd again.
 | `helm-rgfd-rg-executable` | `"rg"` | ripgrep program |
 | `helm-rgfd-fd-executable` | `nil` | fd program; `nil` detects `fdfind` or `fd` |
 | `helm-rgfd-rg-extra-args` | `nil` | extra rg arguments, e.g. `("--type" "cpp")` |
-| `helm-rgfd-fd-extra-args` | `nil` | extra fd arguments, e.g. `("--full-path")` |
+| `helm-rgfd-fd-extra-args` | `nil` | extra fd arguments, e.g. `("--extension" "el")` |
 | `helm-rgfd-tools` | `(rg fd)` | which searches to show, in order |
+| `helm-rgfd-match-style` | `any-order` | multi-term matching: `any-order` (AND) or `ordered` |
 | `helm-rgfd-max-matches` | `2000000` | safety limit on matches per tool (`nil` for none) |
 | `helm-rgfd-max-output-bytes` | `512 MiB` | safety limit on raw output bytes per tool (`nil` for none) |
 | `helm-rgfd-page-size` | `nil` | candidates per page (`nil` = `max(2 × height, 100)`) |
@@ -132,11 +156,13 @@ that change rg's output format there may confuse helm-rgfd; add
 
 ## How it works
 
-helm-rgfd runs rg and fd itself, collects their raw output into a hidden
-unibyte buffer per search (switching to Emacs's native C buffer insertion
-after the first chunk), sorts finished results asynchronously with external
-`sort`, and feeds only the active page of parsed candidates to ordinary helm
-sources. The design notes are in [docs/DESIGN.md](docs/DESIGN.md).
+helm-rgfd runs rg and fd asynchronously into temporary files under
+`temporary-file-directory` (a tmpfs directory is recommended for large
+searches), indexes them in small yielding chunks, sorts finished results
+asynchronously with external `sort -o`, and feeds only the active page of
+parsed candidates to ordinary helm sources. All temporary files are deleted
+when a search is replaced or the session ends. The design notes are in
+[docs/DESIGN.md](docs/DESIGN.md).
 
 ## Development
 

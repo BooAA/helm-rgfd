@@ -53,7 +53,7 @@
                          (concat "abc\0render\0" (make-string 32 ?z)) t)
   (helm-rgfd-fuzz--write root "special/latin1.txt"
                          "caf\xe9 \xff needle latin1\n" t)
-  (helm-rgfd-fuzz--write root "special/has\nnewline_file.txt" "000\n")
+  (helm-rgfd-fuzz--write root "special/has\nnewline_file.txt" "")
   ;; 120 files with common/medium/rare tokens so queries span both sides of
   ;; narrowing threshold (when threshold is varied in fuzz cases).
   (dotimes (i 120)
@@ -101,23 +101,117 @@ STATUS is `ok' or `error', and RECORDS is a list of (REL LINE COL TEXT)."
                                             (< (nth 2 a) (nth 2 b)))))))))))))))
 
 (defun helm-rgfd-fuzz--direct-fd (root pattern hidden)
-  "Run fd directly; return (STATUS . SORTED-REL-NAMES)."
+  "Run fd + rg --null-data directly on relative paths in ROOT.
+Return (STATUS . SORTED-REL-NAMES)."
   (let ((default-directory root)
-        (fd (helm-rgfd--fd-program)))
+        (fd (helm-rgfd--fd-program))
+        (rg (helm-rgfd--rg-program)))
     (with-temp-buffer
       (let* ((coding-system-for-read 'utf-8-unix)
-             (code (apply #'call-process fd nil t nil
-                          (append '("--color=never" "--print0"
-                                    "--type" "f" "--type" "l")
-                                  (and hidden '("--hidden" "--no-ignore"
-                                                "--exclude" ".git"))
-                                  (list "--" pattern)))))
-        (if (not (eq code 0))
+             (fd-code (apply #'call-process fd nil t nil
+                             (append '("--color=never" "--print0"
+                                       "--strip-cwd-prefix"
+                                       "--type" "f" "--type" "l")
+                                     (and hidden '("--hidden" "--no-ignore"
+                                                   "--exclude" ".git"))
+                                     (list "--" "")))))
+        (if (not (eq fd-code 0))
             (cons 'error nil)
-          (cons 'ok
-                (sort (mapcar #'helm-rgfd--relative
-                              (split-string (buffer-string) "\0" t))
-                      #'string<)))))))
+          (let ((rg-code (call-process-region
+                          (point-min) (point-max) rg t t nil
+                          "-a" "--color=never" "--null-data" "--smart-case"
+                          "-e" pattern)))
+            (if (not (memq rg-code '(0 1)))
+                (cons 'error nil)
+              (cons 'ok
+                    (sort (split-string (buffer-string) "\0" t)
+                          #'string<)))))))))
+
+(defun helm-rgfd-fuzz--direct-rg-multi (root pattern hidden style)
+  "Independent oracle for multi-term rg in STYLE (`any-order' or `ordered')."
+  (let* ((parsed (helm-rgfd--parse-pattern pattern))
+         (pos (car parsed))
+         (neg (cdr parsed)))
+    (cond
+     ((and (null pos) (null neg)) '(ok . nil))
+     ((and (helm-rgfd--multi-term-p parsed)
+           (cl-some (lambda (t0) (not (helm-rgfd--balanced-parens-p t0)))
+                    (append pos neg)))
+      '(error . nil))
+     ((not (helm-rgfd--multi-term-p parsed))
+      (helm-rgfd-fuzz--direct-rg root (or (car pos) pattern) hidden))
+     (t
+      (catch 'err
+        (let* ((first-pat
+                (if (and (eq style 'ordered) pos)
+                    (mapconcat #'helm-rgfd--term-case-wrap pos ".*?")
+                  (or (car pos) "")))
+               (first-res (helm-rgfd-fuzz--direct-rg root first-pat hidden))
+               (acc (if (eq (car first-res) 'error)
+                        (throw 'err '(error . nil))
+                      (cdr first-res))))
+          (cl-flet ((to-set (recs)
+                      (let ((ht (make-hash-table :test 'equal)))
+                        (dolist (r recs)
+                          (puthash (cons (nth 0 r) (nth 1 r)) t ht))
+                        ht)))
+            ;; Validate every positive term and intersect (for any-order).
+            (dolist (p (if (eq style 'ordered) pos (cdr pos)))
+              (let ((res (helm-rgfd-fuzz--direct-rg root p hidden)))
+                (when (eq (car res) 'error) (throw 'err '(error . nil)))
+                (unless (eq style 'ordered)
+                  (let ((set (to-set (cdr res))))
+                    (setq acc (cl-remove-if-not
+                               (lambda (r) (gethash (cons (nth 0 r) (nth 1 r)) set))
+                               acc))))))
+            (dolist (n neg)
+              (let ((res (helm-rgfd-fuzz--direct-rg root n hidden)))
+                (when (eq (car res) 'error) (throw 'err '(error . nil)))
+                (let ((set (to-set (cdr res))))
+                  (setq acc (cl-remove-if
+                             (lambda (r) (gethash (cons (nth 0 r) (nth 1 r)) set))
+                             acc)))))
+            (cons 'ok acc))))))))
+
+(defun helm-rgfd-fuzz--direct-fd-multi (root pattern hidden style)
+  "Independent oracle for multi-term fd in STYLE (`any-order' or `ordered')."
+  (let* ((parsed (helm-rgfd--parse-pattern pattern))
+         (pos (car parsed))
+         (neg (cdr parsed)))
+    (cond
+     ((and (null pos) (null neg)) '(ok . nil))
+     ((and (helm-rgfd--multi-term-p parsed)
+           (cl-some (lambda (t0) (not (helm-rgfd--balanced-parens-p t0)))
+                    (append pos neg)))
+      '(error . nil))
+     ((not (helm-rgfd--multi-term-p parsed))
+      (helm-rgfd-fuzz--direct-fd root (or (car pos) pattern) hidden))
+     (t
+      (catch 'err
+        (let* ((first-pat
+                (if (and (eq style 'ordered) pos)
+                    (mapconcat #'helm-rgfd--term-case-wrap pos ".*?")
+                  (or (car pos) "")))
+               (first-res (helm-rgfd-fuzz--direct-fd root first-pat hidden))
+               (acc (if (eq (car first-res) 'error)
+                        (throw 'err '(error . nil))
+                      (cdr first-res))))
+          (cl-flet ((to-set (files)
+                      (let ((ht (make-hash-table :test 'equal)))
+                        (dolist (f files) (puthash f t ht))
+                        ht)))
+            (dolist (p (if (eq style 'ordered) pos (cdr pos)))
+              (let ((res (helm-rgfd-fuzz--direct-fd root p hidden)))
+                (when (eq (car res) 'error) (throw 'err '(error . nil)))
+                (unless (eq style 'ordered)
+                  (let ((set (to-set (cdr res))))
+                    (setq acc (cl-remove-if-not (lambda (f) (gethash f set)) acc))))))
+            (dolist (n neg)
+              (let ((res (helm-rgfd-fuzz--direct-fd root n hidden)))
+                (when (eq (car res) 'error) (throw 'err '(error . nil)))
+                (let ((set (to-set (cdr res))))
+                  (setq acc (cl-remove-if (lambda (f) (gethash f set)) acc)))))
+            (cons 'ok acc))))))))
 
 (defun helm-rgfd-fuzz--wait (session)
   "Wait for SESSION searches (including sort) to finish."
@@ -157,8 +251,13 @@ STATUS is `ok' or `error', and RECORDS is a list of (REL LINE COL TEXT)."
     "alpha_10" "common" "token" "-flag" "a.b" "a\\.b" "a\\+b" "foo\\("
     "foo(bar)" "\\[abc\\]" "^int" "end$" "caf\u00e9" "\u4e2d\u6587"
     "\U0001F600" "needle" "mod_" "pkg0" "return" "void" "zzz_none"
-    "a(b" "[unclosed" "*bad" "" "e" "x" "newline")
-  "Pattern pool covering literal, smart-case, regex, invalid, unicode, flags.")
+    "a(b" "[unclosed" "*bad" "" "e" "x" "newline"
+    ;; Multi-term, negation, escaping, smart-case, paren-injection:
+    "render void" "void render" "Render return" "return Render"
+    "common token -flag" "render !util" "mod_ !render" "!alpha"
+    "render !" "foo\\ bar" "dos\\ line" "\\!render"
+    "render  void " "a( b)" "render foo(" "render ![" "xxxx render")
+  "Pattern pool covering literal, smart-case, regex, multi-term, invalid, unicode.")
 
 (defun helm-rgfd-fuzz--pick (seq state)
   "Pick a random element from SEQ using random STATE."
@@ -204,6 +303,8 @@ STATUS is `ok' or `error', and RECORDS is a list of (REL LINE COL TEXT)."
                     (helm-rgfd-fuzz--pick '(10 50 500 5000) state))
                    (helm-rgfd-min-input-length
                     (helm-rgfd-fuzz--pick '(1 2) state))
+                   (helm-rgfd-match-style
+                    (helm-rgfd-fuzz--pick '(any-order any-order ordered) state))
                    ;; Occasionally set a low safety limit to fuzz overflow handling.
                    (low-limit (= 0 (cl-random 25 state)))
                    (helm-rgfd-max-matches (if low-limit 25 2000000))
@@ -252,19 +353,24 @@ STATUS is `ok' or `error', and RECORDS is a list of (REL LINE COL TEXT)."
                               (cl-incf rerun-above-thresh))))))
                     ;; Final settle and differential verification.
                     (helm-rgfd-fuzz--wait session)
-                    (if (< (length final-pat) helm-rgfd-min-input-length)
+                    (if (not (helm-rgfd--pattern-long-enough-p final-pat))
                         (progn
                           (when (helm-rgfd--search-of session 'rg)
                             (error "Case %d: expected nil rg for short pattern %S" case-i final-pat))
                           (when (helm-rgfd--search-of session 'fd)
                             (error "Case %d: expected nil fd for short pattern %S" case-i final-pat)))
                       ;; Verify rg
-                      (let* ((key (cons hidden final-pat))
+                      (let* ((style helm-rgfd-match-style)
+                             (multi (helm-rgfd--multi-term-p
+                                     (helm-rgfd--parse-pattern final-pat)))
+                             (key (list hidden style final-pat))
                              (exp-rg (or (gethash key direct-rg-cache)
-                                         (puthash key (helm-rgfd-fuzz--direct-rg root final-pat hidden)
+                                         (puthash key (helm-rgfd-fuzz--direct-rg-multi
+                                                       root final-pat hidden style)
                                                   direct-rg-cache)))
                              (exp-fd (or (gethash key direct-fd-cache)
-                                         (puthash key (helm-rgfd-fuzz--direct-fd root final-pat hidden)
+                                         (puthash key (helm-rgfd-fuzz--direct-fd-multi
+                                                       root final-pat hidden style)
                                                   direct-fd-cache)))
                              (rg (helm-rgfd--search-of session 'rg))
                              (fd (helm-rgfd--search-of session 'fd)))
@@ -272,8 +378,8 @@ STATUS is `ok' or `error', and RECORDS is a list of (REL LINE COL TEXT)."
                          ((eq (car exp-rg) 'error)
                           (cl-incf error-hits)
                           (unless (eq (helm-rgfd--search-status rg) 'error)
-                            (error "Case %d rg pat=%S expected error, got %S"
-                                   case-i final-pat (helm-rgfd--search-status rg))))
+                            (error "Case %d rg pat=%S style=%S expected error, got %S"
+                                   case-i final-pat style (helm-rgfd--search-status rg))))
                          ((eq (helm-rgfd--search-status rg) 'overflow)
                           (cl-incf overflow-hits)
                           (unless (> (length (cdr exp-rg)) helm-rgfd-max-matches)
@@ -284,19 +390,35 @@ STATUS is `ok' or `error', and RECORDS is a list of (REL LINE COL TEXT)."
                             (error "Case %d rg missing overflow header" case-i)))
                          (t
                           (unless (eq (helm-rgfd--search-status rg) 'done)
-                            (error "Case %d rg pat=%S expected done, got %S"
-                                   case-i final-pat (helm-rgfd--search-status rg)))
+                            (error "Case %d rg pat=%S style=%S expected done, got %S"
+                                   case-i final-pat style (helm-rgfd--search-status rg)))
                           (unless (= (helm-rgfd--search-count rg) (length (cdr exp-rg)))
-                            (error "Case %d rg pat=%S count=%d != direct=%d"
-                                   case-i final-pat (helm-rgfd--search-count rg)
+                            (error "Case %d rg pat=%S style=%S count=%d != direct=%d"
+                                   case-i final-pat style (helm-rgfd--search-count rg)
                                    (length (cdr exp-rg))))
                           (let ((ours (helm-rgfd-fuzz--ours-rg
                                        (helm-rgfd-fuzz--extract-all-by-paging
                                         session 'rg page-size)
                                        root)))
-                            (unless (equal ours (cdr exp-rg))
-                              (error "Case %d rg pat=%S hidden=%S paged set mismatch (ours=%d exp=%d)"
-                                     case-i final-pat hidden (length ours) (length (cdr exp-rg)))))))
+                            (if multi
+                                ;; In multi-term mode col is computed from earliest visible match
+                                ;; and rg's --max-columns-preview suffix count may differ from
+                                ;; single-term rg; verify exact (REL LINE) and exact text (modulo
+                                ;; truncated-line preview suffix).
+                                (unless (and (= (length ours) (length (cdr exp-rg)))
+                                             (cl-every
+                                              (lambda (a b)
+                                                (and (equal (nth 0 a) (nth 0 b))
+                                                     (eql (nth 1 a) (nth 1 b))
+                                                     (or (equal (nth 3 a) (nth 3 b))
+                                                         (and (string-match-p helm-rgfd--truncated-regexp (nth 3 a))
+                                                              (string-match-p helm-rgfd--truncated-regexp (nth 3 b))))))
+                                              ours (cdr exp-rg)))
+                                  (error "Case %d rg multi pat=%S style=%S hidden=%S mismatch"
+                                         case-i final-pat style hidden))
+                              (unless (equal ours (cdr exp-rg))
+                                (error "Case %d rg pat=%S hidden=%S paged set mismatch (ours=%d exp=%d)"
+                                       case-i final-pat hidden (length ours) (length (cdr exp-rg))))))))
                         ;; Verify fd
                         (cond
                          ((eq (car exp-fd) 'error)

@@ -368,11 +368,15 @@ class TestBigTree(unittest.TestCase):
             direct.append(path[2:] if path.startswith("./") else path)
             direct[-1] += ":" + rest
         fd_name = "fdfind" if shutil.which("fdfind") else "fd"
+        fd_all = subprocess.run(
+            [fd_name, "--color=never", "--print0", "--strip-cwd-prefix",
+             "--type", "f", "--type", "l", "--", ""],
+            cwd=self.root, capture_output=True).stdout
         names = subprocess.run(
-            [fd_name, "--color=never", "--print0", "--type", "f", "--type", "l",
-             "--", "_12_"], cwd=self.root, capture_output=True,
-            text=True).stdout.split("\0")
-        names = [n[2:] if n.startswith("./") else n for n in names if n]
+            ["rg", "-a", "--color=never", "--null-data", "--smart-case",
+             "-e", "_12_"], input=fd_all, capture_output=True).stdout.decode(
+                 "utf-8", "surrogateescape").split("\0")
+        names = [n for n in names if n]
         content = section(snap, "Content") or []
         files = section(snap, "Files") or []
         self.assertGreater(len(content), 10)
@@ -569,9 +573,13 @@ class TestKernelTree(unittest.TestCase):
 
     def _direct_fd_count(self, pattern):
         fd_name = "fdfind" if shutil.which("fdfind") else "fd"
+        fd_all = subprocess.run(
+            [fd_name, "--color=never", "--print0", "--strip-cwd-prefix",
+             "--type", "f", "--type", "l", "--", ""],
+            cwd=self.ROOT, capture_output=True).stdout
         out = subprocess.run(
-            [fd_name, "--color=never", "--print0", "--type", "f", "--type", "l",
-             "--", pattern], cwd=self.ROOT, capture_output=True).stdout
+            ["rg", "-a", "--color=never", "--null-data", "--smart-case",
+             "-e", pattern], input=fd_all, capture_output=True).stdout
         return out.count(b"\0")
 
     def test_kernel_kswapd_and_static_exact_and_last_match(self):

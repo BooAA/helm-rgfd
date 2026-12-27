@@ -32,7 +32,8 @@
 ;;
 ;; Both tools run as external asynchronous processes in the project
 ;; root (or `default-directory' outside a project).  Output is
-;; collected directly into a hidden unibyte buffer per search without
+;; collected directly into a temporary file per search (with a hidden
+;; unibyte buffer fallback), indexed in small yielding chunks without
 ;; per-line Lisp parsing, and only the currently visible page of
 ;; candidates is parsed and passed to helm.  Moving near the edge of a
 ;; page loads the next or previous page seamlessly; `M->' and `C-c >'
@@ -90,7 +91,7 @@ For example (\"--type\" \"cpp\") or (\"--no-config\")."
 
 (defcustom helm-rgfd-fd-extra-args nil
   "Extra command line arguments passed to fd, before the pattern.
-For example (\"--extension\" \"el\") or (\"--full-path\")."
+For example (\"--extension\" \"el\") or (\"--max-depth\" \"4\")."
   :type '(repeat string))
 
 (defcustom helm-rgfd-max-matches 2000000
@@ -119,6 +120,15 @@ slides the page automatically as you navigate."
 Mouse support makes helm build a keymap for every candidate line,
 which roughly doubles the cost of each redisplay."
   :type 'boolean)
+
+(defcustom helm-rgfd-match-style 'any-order
+  "How multiple whitespace-separated terms are matched.
+`any-order' matches lines and file names containing all positive
+terms in any order (and none of the `!term' negated terms).
+`ordered' requires positive terms to appear in the order typed.
+Use `\\ ' for a literal space and `\\!' for a literal leading bang."
+  :type '(choice (const :tag "Any order (AND)" any-order)
+                 (const :tag "Ordered (space = .*)" ordered)))
 
 (defcustom helm-rgfd-min-input-length 2
   "Minimum pattern length before searching starts."
@@ -253,6 +263,7 @@ cheaper than several times in the middle.")
   "One run of a tool for one pattern."
   tool                 ; tool name
   pattern
+  (match-style 'any-order)
   process
   stderr-process
   buffer               ; hidden unibyte buffer (fallback when file is nil)
@@ -294,6 +305,7 @@ cheaper than several times in the middle.")
   "State shared by the sources of one `helm-rgfd' session."
   root
   hidden
+  (match-style 'any-order)
   (tools nil)          ; names of the tools of this session, in order
   (programs nil)       ; alist (NAME . PROGRAM)
   (pattern nil)        ; pattern of the current searches
@@ -423,6 +435,193 @@ documented, so check it once per program."
                                        "-s" "-t" "\\0" "-k1,1" "-z")))
                  prog)))))
 
+(defvar helm-rgfd--rg-pcre2-support (make-hash-table :test 'equal)
+  "Cache: rg program -> whether it was built with PCRE2 support.")
+
+(defun helm-rgfd--rg-supports-pcre2-p (program)
+  "Return non-nil if rg PROGRAM supports --pcre2."
+  (let ((cached (gethash program helm-rgfd--rg-pcre2-support 'unknown)))
+    (if (not (eq cached 'unknown))
+        cached
+      (puthash program
+               (ignore-errors
+                 (eq 0 (call-process program nil nil nil "--pcre2-version")))
+               helm-rgfd--rg-pcre2-support))))
+
+(defun helm-rgfd--parse-pattern (pattern)
+  "Split PATTERN into (POSITIVE . NEGATIVE) term lists.
+Unescaped ASCII spaces and tabs separate terms.  `\\ ' inserts a
+literal space, `\\!' at the start of a term inserts a literal bang,
+and `\\\\' preserves an escaped backslash.  A term starting with
+unescaped `!' is negated; a bare `!' is ignored."
+  (let ((i 0)
+        (len (length pattern))
+        (pos nil)
+        (neg nil)
+        (chars nil)
+        (in-tok nil)
+        (negated nil))
+    (cl-flet ((flush ()
+                (when in-tok
+                  (let ((tok (concat (nreverse chars))))
+                    (cond
+                     (negated
+                      (unless (string-empty-p tok)
+                        (push tok neg)))
+                     ((not (string-empty-p tok))
+                      (push tok pos))))
+                  (setq chars nil in-tok nil negated nil))))
+      (while (< i len)
+        (let ((ch (aref pattern i)))
+          (cond
+           ((or (eq ch ?\s) (eq ch ?\t))
+            (flush)
+            (setq i (1+ i)))
+           ((and (not in-tok) (eq ch ?!))
+            (setq in-tok t negated t i (1+ i)))
+           ((and (eq ch ?\\) (< (1+ i) len))
+            (let ((next (aref pattern (1+ i))))
+              (cond
+               ((or (eq next ?\s) (eq next ?\t))
+                (setq in-tok t)
+                (push next chars)
+                (setq i (+ i 2)))
+               ((and (not in-tok) (eq next ?!))
+                (setq in-tok t)
+                (push ?! chars)
+                (setq i (+ i 2)))
+               ((eq next ?\\)
+                (setq in-tok t)
+                (push ?\\ chars)
+                (push ?\\ chars)
+                (setq i (+ i 2)))
+               (t
+                (setq in-tok t)
+                (push ?\\ chars)
+                (push next chars)
+                (setq i (+ i 2))))))
+           (t
+            (setq in-tok t)
+            (push ch chars)
+            (setq i (1+ i))))))
+      (flush))
+    (cons (nreverse pos) (nreverse neg))))
+
+(defun helm-rgfd--balanced-parens-p (term)
+  "Return non-nil if unescaped parentheses and brackets in TERM are balanced."
+  (let ((i 0) (len (length term)) (depth 0) (in-class nil) (class-start nil))
+    (catch 'bad
+      (while (< i len)
+        (let ((ch (aref term i)))
+          (cond
+           ((and (eq ch ?\\) (< (1+ i) len))
+            (setq i (+ i 2)))
+           (in-class
+            (when (and (eq ch ?\])
+                       (not (= i class-start))
+                       (not (and (= i (1+ class-start))
+                                 (eq (aref term class-start) ?^))))
+              (setq in-class nil))
+            (setq i (1+ i)))
+           ((eq ch ?\[)
+            (setq in-class t class-start (1+ i) i (1+ i)))
+           ((eq ch ?\()
+            (setq depth (1+ depth) i (1+ i)))
+           ((eq ch ?\))
+            (setq depth (1- depth) i (1+ i))
+            (when (< depth 0) (throw 'bad nil)))
+           (t (setq i (1+ i))))))
+      (and (not in-class) (= depth 0)))))
+
+(defun helm-rgfd--pattern-long-enough-p (pattern)
+  "Return non-nil if PATTERN has enough content to start searching."
+  (if (<= helm-rgfd-min-input-length 0)
+      t
+    (let* ((parsed (helm-rgfd--parse-pattern pattern))
+           (terms (append (car parsed) (cdr parsed))))
+      (and terms
+           (>= (cl-reduce #'+ terms :key #'length :initial-value 0)
+               helm-rgfd-min-input-length)))))
+
+(defun helm-rgfd--multi-term-p (parsed)
+  "Return non-nil if PARSED (POS . NEG) requires multi-term matching."
+  (or (> (length (car parsed)) 1)
+      (not (null (cdr parsed)))))
+
+(defun helm-rgfd--term-case-wrap (term)
+  "Wrap TERM with PCRE2/Rust inline smart-case modifier."
+  (let ((cs (let ((case-fold-search nil))
+              (string-match-p "[[:upper:]]" term))))
+    (concat (if cs "(?-i:" "(?i:") term ")")))
+
+(defun helm-rgfd--sort-terms-selective (terms)
+  "Return a copy of TERMS sorted longest-first for selectivity."
+  (sort (copy-sequence terms) (lambda (a b) (> (length a) (length b)))))
+
+(defun helm-rgfd--rg-multi-pcre2 (pos neg style)
+  "Build a `^'-anchored PCRE2 pattern for POS, NEG and match STYLE."
+  (let ((pos-part
+         (cond
+          ((null pos) "")
+          ((eq style 'ordered)
+           (concat "(?=.*?"
+                   (mapconcat #'helm-rgfd--term-case-wrap pos ".*?")
+                   ")"))
+          (t
+           (mapconcat (lambda (p)
+                        (concat "(?=.*?" (helm-rgfd--term-case-wrap p) ")"))
+                      (helm-rgfd--sort-terms-selective pos)
+                      ""))))
+        (neg-part
+         (mapconcat (lambda (n)
+                      (concat "(?!.*?" (helm-rgfd--term-case-wrap n) ")"))
+                    neg "")))
+    (concat "^" pos-part neg-part)))
+
+(defun helm-rgfd--fd-multi-pcre2 (pos neg style full-path)
+  "Build a PCRE2 `--null-data' filter pattern for fd POS, NEG and STYLE.
+When FULL-PATH is non-nil, match against the whole path, else the basename."
+  (let* ((wild (if full-path ".*?" "[^/]*?"))
+         (prefix (if full-path "^(?s:" "^(?:(?s:.*)/)?"))
+         (suffix (if full-path ")" "[^/]*$"))
+         (pos-part
+          (cond
+           ((null pos) "")
+           ((eq style 'ordered)
+            (concat "(?=" wild
+                    (mapconcat #'helm-rgfd--term-case-wrap pos wild)
+                    ")"))
+           (t
+            (mapconcat (lambda (p)
+                         (concat "(?=" wild (helm-rgfd--term-case-wrap p) ")"))
+                       (helm-rgfd--sort-terms-selective pos)
+                       ""))))
+         (neg-part
+          (mapconcat (lambda (n)
+                       (concat "(?!" wild (helm-rgfd--term-case-wrap n) ")"))
+                     neg "")))
+    (concat prefix pos-part neg-part suffix)))
+
+(defun helm-rgfd--all-ascii-p (terms)
+  "Return non-nil if every string in TERMS contains only ASCII bytes."
+  (cl-every (lambda (s) (string-match-p "\\`[\0-\177]*\\'" s)) terms))
+
+(defun helm-rgfd--rg-multi-args (pos neg style hidden)
+  "Return rg --pcre2 arguments for multi-term POS, NEG, STYLE and HIDDEN."
+  (append
+   '("--no-heading" "--line-number" "--column" "--null"
+     "--line-buffered" "--pcre2" "--color=never")
+   ;; When all terms are ASCII, disable PCRE2 UTF-8 validation so `.*?'
+   ;; can advance across non-UTF-8 bytes (e.g. EUC-JP, Latin-1) on a line.
+   (and (helm-rgfd--all-ascii-p (append pos neg))
+        '("--no-pcre2-unicode"))
+   (and helm-rgfd-max-columns
+        (list (format "--max-columns=%d" helm-rgfd-max-columns)
+              "--max-columns-preview"))
+   (and hidden '("--hidden" "--no-ignore" "--glob=!.git"))
+   helm-rgfd-rg-extra-args
+   (list "-e" (helm-rgfd--rg-multi-pcre2 pos neg style) "--" ".")))
+
 (defun helm-rgfd--rg-args (pattern hidden)
   "Return the rg arguments searching PATTERN.
 HIDDEN non-nil means search hidden and ignored files too."
@@ -448,7 +647,7 @@ HIDDEN non-nil means search hidden and ignored files too."
 HIDDEN non-nil means search hidden and ignored files too.  PROGRAM
 is the fd program that will run, used to check optional features."
   (append
-   '("--color=never" "--print0" "--type" "f" "--type" "l")
+   '("--color=never" "--print0" "--full-path" "--type" "f" "--type" "l")
    (and program (helm-rgfd--fd-supports-buffer-time-p program)
         '("--max-buffer-time=0"))
    (and hidden '("--hidden" "--no-ignore" "--exclude" ".git"))
@@ -519,11 +718,35 @@ byte column of the match, TEXT the line and SPANS a list of
                 ":" text)
         (list (concat root rel) line col)))
 
-(defun helm-rgfd--parse-rg (record root &optional _pattern)
+(defun helm-rgfd--term-spans (text terms)
+  "Return a list of (START . END) spans matching literal TERMS in TEXT.
+Each term uses smart-case; terms containing regexp operators other
+than `.' are skipped because rg/fd regexps do not translate to
+Emacs regexps."
+  (let (spans)
+    (dolist (term terms)
+      (when (and (> (length term) 0)
+                 (not (string-match-p "[][*+?^$(){}|\\]" term)))
+        (let* ((case-fold-search
+                (not (let ((case-fold-search nil))
+                       (string-match-p "[[:upper:]]" term))))
+               (re (regexp-quote term))
+               (start 0))
+          (while (and (< start (length text)) (string-match re text start))
+            (let ((mb (match-beginning 0))
+                  (me (match-end 0)))
+              (when (> me mb)
+                (push (cons mb me) spans))
+              (setq start (max (1+ start) me)))))))
+    (nreverse spans)))
+
+(defun helm-rgfd--parse-rg (record root &optional pattern)
   "Parse one rg output RECORD for a search in ROOT.
 RECORD is \"PATH\\0LINE:COLUMN:TEXT\", possibly with ANSI colors
-around matches.  Return a candidate (DISPLAY . (FILE LINE COLUMN))
-with FILE absolute, or nil if RECORD cannot be parsed."
+around matches.  In multi-term mode (when ANSI colors are absent),
+highlights positive terms from PATTERN on the visible page and
+computes the first-match byte column.  Return a candidate
+\(DISPLAY . (FILE LINE COLUMN)) with FILE absolute, or nil."
   (let ((nul (string-search "\0" record)))
     (when nul
       (let* ((rel (helm-rgfd--relative
@@ -534,37 +757,35 @@ with FILE absolute, or nil if RECORD cannot be parsed."
           (let* ((line (string-to-number (match-string 1 rest)))
                  (col (string-to-number (match-string 2 rest)))
                  (offset (match-end 0))
-                 (text (substring rest offset)))
+                 (text (substring rest offset))
+                 (spans (mapcar (lambda (s) (cons (- (car s) offset) (- (cdr s) offset)))
+                                (cdr parsed))))
             (when (string-suffix-p "\r" text)
               (setq text (substring text 0 -1)))
-            (helm-rgfd--rg-candidate
-             rel line col text
-             (mapcar (lambda (s) (cons (- (car s) offset) (- (cdr s) offset)))
-                     (cdr parsed))
-             root)))))))
+            (when (and (null spans) pattern (not (string-empty-p pattern)))
+              (let ((pp (helm-rgfd--parse-pattern pattern)))
+                (when (and (helm-rgfd--multi-term-p pp) (car pp))
+                  (setq spans (helm-rgfd--term-spans text (car pp)))
+                  (when spans
+                    (let ((first-beg (apply #'min (mapcar #'car spans))))
+                      (setq col (1+ (length (encode-coding-string
+                                             (substring text 0 first-beg)
+                                             'utf-8-unix)))))))))
+            (helm-rgfd--rg-candidate rel line col text spans root)))))))
 
 (defun helm-rgfd--highlight-literal (string pattern)
   "Return a copy of STRING with occurrences of PATTERN highlighted.
-PATTERN is matched literally, case-insensitively unless it contains
-an upper case letter.  Nothing is highlighted when PATTERN contains
-regexp operators other than \".\", because rg and fd regexps cannot
-be translated to Emacs regexps exactly."
-  (let ((s (copy-sequence string)))
-    (when (and (> (length pattern) 0)
-               (not (string-match-p "[][*+?^$(){}|\\]" pattern)))
-      (let ((case-fold-search (not (let ((case-fold-search nil))
-                                     (string-match-p "[[:upper:]]" pattern))))
-            (re (regexp-quote pattern))
-            (start 0))
-        (while (and (< start (length s)) (string-match re s start))
-          (add-face-text-property (match-beginning 0) (match-end 0)
-                                  'helm-rgfd-match nil s)
-          (setq start (max (1+ start) (match-end 0))))))
+PATTERN is split into positive terms; each term is matched
+smart-case (literally when it has no regexp operators)."
+  (let ((s (copy-sequence string))
+        (pos (car (helm-rgfd--parse-pattern pattern))))
+    (dolist (span (helm-rgfd--term-spans s pos))
+      (add-face-text-property (car span) (cdr span) 'helm-rgfd-match nil s))
     s))
 
 (defun helm-rgfd--parse-fd (record root pattern)
   "Parse one fd output RECORD (a file name) for a search in ROOT.
-PATTERN is highlighted in the base name when it is a plain string.
+PATTERN terms are highlighted across the relative path.
 Return a candidate (DISPLAY . FILE) with FILE absolute, or nil."
   (unless (string-empty-p record)
     (let* ((rel (helm-rgfd--relative record))
@@ -573,10 +794,12 @@ Return a candidate (DISPLAY . FILE) with FILE absolute, or nil."
                          (string-replace "\n" "\\n" rel)
                        rel))
            (dir (file-name-directory disp-rel))
-           (base (file-name-nondirectory disp-rel)))
-      (cons (concat (if dir (propertize dir 'face 'helm-rgfd-directory) "")
-                    (helm-rgfd--highlight-literal base pattern))
-            (concat root rel)))))
+           (disp (copy-sequence disp-rel)))
+      (when dir
+        (add-face-text-property 0 (length dir) 'helm-rgfd-directory t disp))
+      (dolist (span (helm-rgfd--term-spans disp (car (helm-rgfd--parse-pattern pattern))))
+        (add-face-text-property (car span) (cdr span) 'helm-rgfd-match nil disp))
+      (cons disp (concat root rel)))))
 
 (defun helm-rgfd--parse (search record root)
   "Parse RECORD of SEARCH run in ROOT into a candidate, or return nil."
@@ -897,12 +1120,32 @@ fd and Emacs all match it as a plain string."
         (push (substring text pos) parts))
       (apply #'concat (nreverse parts)))))
 
-(defun helm-rgfd--narrow-rg-buffer (old-buf _root pattern)
-  "Narrow rg records in OLD-BUF to those also matching PATTERN.
+(defun helm-rgfd--terms-match-text-p (text pos neg style)
+  "Return non-nil if TEXT matches literal POS and NEG terms in STYLE."
+  (and (cl-every (lambda (n) (null (helm-rgfd--literal-spans text n))) neg)
+       (if (eq style 'ordered)
+           (let ((idx 0) (ok t))
+             (dolist (p pos)
+               (when ok
+                 (let ((case-fold-search (helm-rgfd--smart-case-fold p))
+                       (re (regexp-quote p)))
+                   (if (and (<= idx (length text)) (string-match re text idx))
+                       (setq idx (match-end 0))
+                     (setq ok nil)))))
+             ok)
+         (cl-every (lambda (p) (helm-rgfd--literal-spans text p)) pos))))
+
+(defun helm-rgfd--narrow-rg-buffer (old-buf _root pattern &optional style)
+  "Narrow rg records in OLD-BUF to those also matching PATTERN in STYLE.
 Return (NEW-BUF . COUNT) or `fail' if narrowing cannot be exact."
-  (let ((new-buf (helm-rgfd--make-buffer 'rg))
-        (count 0)
-        (ok nil))
+  (let* ((parsed (helm-rgfd--parse-pattern pattern))
+         (pos (car parsed))
+         (neg (cdr parsed))
+         (multi (helm-rgfd--multi-term-p parsed))
+         (style (or style 'any-order))
+         (new-buf (helm-rgfd--make-buffer 'rg))
+         (count 0)
+         (ok nil))
     (unwind-protect
         (let ((res
                (catch 'fail
@@ -927,22 +1170,32 @@ Return (NEW-BUF . COUNT) or `fail' if narrowing cannot be exact."
                                         text)))
                            (when (string-match-p helm-rgfd--truncated-regexp text)
                              (throw 'fail 'fail))
-                           (let ((spans (helm-rgfd--literal-spans text pattern)))
-                             (when spans
-                               (let* ((col (1+ (length
-                                                (encode-coding-string
-                                                 (substring text 0 (caar spans))
-                                                 'utf-8-unix))))
-                                      (out (encode-coding-string
-                                            (concat rel "\0" line ":"
-                                                    (number-to-string col) ":"
-                                                    (helm-rgfd--encode-sgr text spans)
-                                                    "\n")
-                                            'utf-8-unix)))
-                                 (with-current-buffer new-buf
-                                   (goto-char (point-max))
-                                   (insert out))
-                                 (setq count (1+ count))))))))))
+                           (when (helm-rgfd--terms-match-text-p text pos neg style)
+                             (let* ((spans (if multi
+                                               nil
+                                             (helm-rgfd--literal-spans text (car pos))))
+                                    (first-beg (cond
+                                                (spans (caar spans))
+                                                (pos (let ((all (helm-rgfd--term-spans text pos)))
+                                                       (and all (apply #'min (mapcar #'car all)))))))
+                                    (col (if first-beg
+                                             (1+ (length
+                                                  (encode-coding-string
+                                                   (substring text 0 first-beg)
+                                                   'utf-8-unix)))
+                                           1))
+                                    (out (encode-coding-string
+                                          (concat rel "\0" line ":"
+                                                  (number-to-string col) ":"
+                                                  (if multi
+                                                      text
+                                                    (helm-rgfd--encode-sgr text spans))
+                                                  "\n")
+                                          'utf-8-unix)))
+                               (with-current-buffer new-buf
+                                 (goto-char (point-max))
+                                 (insert out))
+                               (setq count (1+ count)))))))))
                  (cons new-buf count))))
           (if (eq res 'fail)
               'fail
@@ -952,12 +1205,16 @@ Return (NEW-BUF . COUNT) or `fail' if narrowing cannot be exact."
         (when (buffer-live-p new-buf)
           (kill-buffer new-buf))))))
 
-(defun helm-rgfd--narrow-fd-buffer (old-buf _root pattern)
-  "Narrow fd records in OLD-BUF to those whose base name matches PATTERN.
-Return (NEW-BUF . COUNT) or `fail'."
-  (let ((new-buf (helm-rgfd--make-buffer 'fd))
-        (count 0)
-        (ok nil))
+(defun helm-rgfd--narrow-fd-buffer (old-buf _root pattern &optional style)
+  "Narrow fd records in OLD-BUF to those whose relative path matches PATTERN.
+STYLE is `any-order' or `ordered'.  Return (NEW-BUF . COUNT) or `fail'."
+  (let* ((parsed (helm-rgfd--parse-pattern pattern))
+         (pos (car parsed))
+         (neg (cdr parsed))
+         (style (or style 'any-order))
+         (new-buf (helm-rgfd--make-buffer 'fd))
+         (count 0)
+         (ok nil))
     (unwind-protect
         (let ((res
                (catch 'fail
@@ -971,10 +1228,8 @@ Return (NEW-BUF . COUNT) or `fail'."
                             (rec (decode-coding-string raw 'utf-8-unix)))
                        (unless found (goto-char (point-max)))
                        (unless (string-empty-p rec)
-                         (let* ((rel (helm-rgfd--relative rec))
-                                (base (file-name-nondirectory rel)))
-                           (when (string-empty-p base) (throw 'fail 'fail))
-                           (when (helm-rgfd--literal-spans base pattern)
+                         (let ((rel (helm-rgfd--relative rec)))
+                           (when (helm-rgfd--terms-match-text-p rel pos neg style)
                              (with-current-buffer new-buf
                                (goto-char (point-max))
                                (insert raw "\0"))
@@ -996,12 +1251,22 @@ Return (NEW-BUF . COUNT) or `fail'."
      (file (helm-rgfd--file-size file))
      ((buffer-live-p buf) (buffer-size buf)))))
 
-(defun helm-rgfd--narrowable-p (search pattern)
-  "Return non-nil if PATTERN results can be computed from SEARCH's data."
-  (let ((size (and search (helm-rgfd--search-data-size search))))
+(defun helm-rgfd--narrowable-p (search pattern &optional style)
+  "Return non-nil if PATTERN in STYLE can be narrowed from SEARCH's data."
+  (let* ((size (and search (helm-rgfd--search-data-size search)))
+         (old-parsed (and search (helm-rgfd--parse-pattern
+                                  (helm-rgfd--search-pattern search))))
+         (new-parsed (helm-rgfd--parse-pattern pattern))
+         (old-pos (car old-parsed))
+         (old-neg (cdr old-parsed))
+         (new-pos (car new-parsed))
+         (new-neg (cdr new-parsed))
+         (eff-style (or style (and search (helm-rgfd--search-match-style search))
+                        'any-order)))
     (and helm-rgfd-narrow
          search
          (eq (helm-rgfd--search-status search) 'done)
+         (eq (helm-rgfd--search-match-style search) eff-style)
          size
          (<= (helm-rgfd--search-count search) helm-rgfd--narrow-max-count)
          (<= size helm-rgfd--narrow-max-bytes)
@@ -1010,9 +1275,25 @@ Return (NEW-BUF . COUNT) or `fail'."
          ;; A ripgrep configuration file may change what matches.
          (not (and (eq (helm-rgfd--search-tool search) 'rg)
                    (getenv "RIPGREP_CONFIG_PATH")))
-         (helm-rgfd--literal-p (helm-rgfd--search-pattern search))
-         (helm-rgfd--literal-p pattern)
-         (string-search (helm-rgfd--search-pattern search) pattern))))
+         (or new-pos new-neg)
+         (cl-every #'helm-rgfd--literal-p (append old-pos old-neg new-pos new-neg))
+         ;; Every old negative term must still be negated (exact match).
+         (cl-every (lambda (n) (member n new-neg)) old-neg)
+         ;; Every old positive term must be refined by a new positive term.
+         (if (eq eff-style 'ordered)
+             ;; In ordered mode, every old positive term must match in order.
+             (let ((rem new-pos) (ok t))
+               (dolist (op old-pos)
+                 (let ((found nil))
+                   (while (and rem (not found))
+                     (when (string-search op (car rem))
+                       (setq found t))
+                     (setq rem (cdr rem)))
+                   (unless found (setq ok nil))))
+               ok)
+           (cl-every (lambda (op)
+                       (cl-some (lambda (np) (string-search op np)) new-pos))
+                     old-pos)))))
 
 (defun helm-rgfd--narrow-search (session search pattern)
   "Return a finished search for PATTERN computed from SEARCH, or nil.
@@ -1020,14 +1301,15 @@ SESSION is the session of SEARCH."
   (let* ((name (helm-rgfd--search-tool search))
          (narrow-fn (helm-rgfd--tool-narrow (helm-rgfd--tool name)))
          (root (helm-rgfd--session-root session))
+         (style (helm-rgfd--session-match-style session))
          (old-file (helm-rgfd--search-file search))
          (res (if old-file
                   (with-temp-buffer
                     (set-buffer-multibyte nil)
                     (insert-file-contents-literally old-file)
-                    (funcall narrow-fn (current-buffer) root pattern))
+                    (funcall narrow-fn (current-buffer) root pattern style))
                 (funcall narrow-fn (helm-rgfd--search-buffer search)
-                         root pattern))))
+                         root pattern style))))
     (unless (eq res 'fail)
       (let ((now (float-time))
             (buf (car res))
@@ -1044,7 +1326,9 @@ SESSION is the session of SEARCH."
                             new-file sep 0 0 0 (helm-rgfd--make-index) 1
                             (max 1 (or (helm-rgfd--file-size new-file) 0)))))
                 (helm-rgfd--search-create
-                 :tool name :pattern pattern :status 'done :narrowed t
+                 :tool name :pattern pattern
+                 :match-style (helm-rgfd--session-match-style session)
+                 :status 'done :narrowed t
                  :sorted (helm-rgfd--search-sorted search)
                  :file new-file
                  :file-pos (nth 0 scan) :count (nth 1 scan)
@@ -1053,7 +1337,9 @@ SESSION is the session of SEARCH."
                  :start-time now :first-time (and (> cnt 0) now) :end-time now)))
           (let ((maxp (with-current-buffer buf (point-max))))
             (helm-rgfd--search-create
-             :tool name :pattern pattern :status 'done :narrowed t
+             :tool name :pattern pattern
+             :match-style (helm-rgfd--session-match-style session)
+             :status 'done :narrowed t
              :sorted (helm-rgfd--search-sorted search)
              :buffer buf :count cnt :counted-pos maxp :counted-end maxp
              :start-time now :first-time (and (> cnt 0) now) :end-time now)))))))
@@ -1193,41 +1479,44 @@ TOTAL-SIZE is the expected byte size; POS, COUNT, END, INDEX and
 INDEX-LEN track progress.  When finished, swaps SORT-FILE in."
   (setf (helm-rgfd--search-sort-timer search) nil)
   (when (and (eq (helm-rgfd--search-status search) 'sorting)
-             (equal sort-file (helm-rgfd--search-sort-file search))
-             (file-exists-p sort-file))
-    (let* ((sep (helm-rgfd--tool-separator
-                 (helm-rgfd--tool (helm-rgfd--search-tool search))))
-           (scan (helm-rgfd--scan-file-chunk
-                  sort-file sep pos count end index index-len
-                  helm-rgfd--scan-chunk))
-           (npos (nth 0 scan))
-           (ncnt (nth 1 scan))
-           (nend (nth 2 scan))
-           (nidx (nth 3 scan))
-           (nlen (nth 4 scan)))
-      (if (< npos total-size)
-          (setf (helm-rgfd--search-sort-timer search)
-                (run-at-time 0.001 nil #'helm-rgfd--index-sorted-file
-                             session search sort-file total-size
-                             npos ncnt nend nidx nlen))
-        (let ((old (helm-rgfd--search-file search)))
-          (if (and (= ncnt (helm-rgfd--search-count search))
-                   (= npos total-size))
-              (progn
-                (setf (helm-rgfd--search-file search) sort-file
-                      (helm-rgfd--search-sort-file search) nil
-                      (helm-rgfd--search-file-pos search) npos
-                      (helm-rgfd--search-file-end search) nend
-                      (helm-rgfd--search-index search) nidx
-                      (helm-rgfd--search-index-len search) nlen
-                      (helm-rgfd--search-sorted search) t)
-                (when (and old (file-exists-p old))
-                  (ignore-errors (delete-file old)))
-                (helm-rgfd--finish-sort session search))
-            (when (file-exists-p sort-file)
-              (ignore-errors (delete-file sort-file)))
-            (setf (helm-rgfd--search-sort-file search) nil)
-            (helm-rgfd--finish-sort session search)))))))
+             (equal sort-file (helm-rgfd--search-sort-file search)))
+    (if (not (file-exists-p sort-file))
+        (progn
+          (setf (helm-rgfd--search-sort-file search) nil)
+          (helm-rgfd--finish-sort session search))
+      (let* ((sep (helm-rgfd--tool-separator
+                   (helm-rgfd--tool (helm-rgfd--search-tool search))))
+             (scan (helm-rgfd--scan-file-chunk
+                    sort-file sep pos count end index index-len
+                    helm-rgfd--scan-chunk))
+             (npos (nth 0 scan))
+             (ncnt (nth 1 scan))
+             (nend (nth 2 scan))
+             (nidx (nth 3 scan))
+             (nlen (nth 4 scan)))
+        (if (and (> npos pos) (< npos total-size))
+            (setf (helm-rgfd--search-sort-timer search)
+                  (run-at-time 0.001 nil #'helm-rgfd--index-sorted-file
+                               session search sort-file total-size
+                               npos ncnt nend nidx nlen))
+          (let ((old (helm-rgfd--search-file search)))
+            (if (and (= ncnt (helm-rgfd--search-count search))
+                     (= npos total-size))
+                (progn
+                  (setf (helm-rgfd--search-file search) sort-file
+                        (helm-rgfd--search-sort-file search) nil
+                        (helm-rgfd--search-file-pos search) npos
+                        (helm-rgfd--search-file-end search) nend
+                        (helm-rgfd--search-index search) nidx
+                        (helm-rgfd--search-index-len search) nlen
+                        (helm-rgfd--search-sorted search) t)
+                  (when (and old (file-exists-p old))
+                    (ignore-errors (delete-file old)))
+                  (helm-rgfd--finish-sort session search))
+              (when (file-exists-p sort-file)
+                (ignore-errors (delete-file sort-file)))
+              (setf (helm-rgfd--search-sort-file search) nil)
+              (helm-rgfd--finish-sort session search))))))))
 
 (defun helm-rgfd--spawn-sort-file (session search)
   "Spawn external sort for SEARCH in SESSION directly into a sorted file."
@@ -1337,6 +1626,10 @@ SEARCH's data buffer and output file."
       (when (processp proc)
         (set-process-filter proc #'ignore)
         (set-process-sentinel proc #'ignore)
+        (when (process-live-p proc)
+          (let ((pid (process-id proc)))
+            (when (and pid (> pid 0))
+              (ignore-errors (signal-process (- pid) 'KILL)))))
         (delete-process proc))
       (when (processp err)
         (set-process-filter err #'ignore)
@@ -1350,8 +1643,12 @@ SEARCH's data buffer and output file."
             (file (helm-rgfd--search-file search)))
         (when (buffer-live-p buf)
           (kill-buffer buf))
-        (when (and file (file-exists-p file))
-          (ignore-errors (delete-file file))))
+        (when file
+          (when (file-exists-p file)
+            (ignore-errors (delete-file file)))
+          (let ((rc (concat file ".rc")))
+            (when (file-exists-p rc)
+              (ignore-errors (delete-file rc))))))
       (setf (helm-rgfd--search-buffer search) nil
             (helm-rgfd--search-file search) nil))))
 
@@ -1611,16 +1908,166 @@ Once all bytes are scanned, ensures trailing separator and starts sort."
           (setf (helm-rgfd--session-dirty session) t)
           (helm-rgfd--schedule-refresh session))))))
 
+(defun helm-rgfd--fd-prefilter-term (term)
+  "Return TERM if safe as an `fd --full-path' pre-filter, else \"\".
+Because `fd --full-path' matches against the absolute path, terms
+anchored with `^' or `\\A' would fail against the leading directory
+prefix; pre-filtering with \"\" lets the downstream relative-path
+filter apply the anchor accurately."
+  (if (or (null term)
+          (string-empty-p term)
+          (string-search "^" term)
+          (string-search "\\A" term))
+      ""
+    term))
+
+(defun helm-rgfd--build-command (session name program pattern out-file sh)
+  "Build the process command list for tool NAME in SESSION.
+PROGRAM is the tool binary, PATTERN the raw user input, OUT-FILE
+the output file (or nil for buffer mode), and SH the shell path."
+  (let* ((tool (helm-rgfd--tool name))
+         (hidden (helm-rgfd--session-hidden session))
+         (style (helm-rgfd--session-match-style session))
+         (parsed (helm-rgfd--parse-pattern pattern))
+         (pos (car parsed))
+         (neg (cdr parsed))
+         (multi (helm-rgfd--multi-term-p parsed)))
+    (cond
+     ;; fd (both single-term and multi-term): match against the relative path
+     ;; (without `./' and without the parent directory prefix above root) by
+     ;; pre-filtering with `fd --full-path --strip-cwd-prefix' and filtering
+     ;; NUL-delimited relative paths with `rg -a --null-data'.
+     ((eq name 'fd)
+      (let* ((rg-prog (or (helm-rgfd--program session 'rg)
+                          (helm-rgfd--rg-program)))
+             (best (if multi
+                       (car (helm-rgfd--sort-terms-selective pos))
+                     (or (car pos) pattern)))
+             (pre (helm-rgfd--fd-prefilter-term best))
+             (pre-cs (and (not (string-empty-p pre))
+                          (let ((case-fold-search nil))
+                            (string-match-p "[[:upper:]]" pre))))
+             (fd-args (append
+                       '("--color=never" "--print0" "--strip-cwd-prefix"
+                         "--full-path" "--type" "f" "--type" "l")
+                       (and (helm-rgfd--fd-supports-buffer-time-p program)
+                            '("--max-buffer-time=0"))
+                       (and (not (string-empty-p pre))
+                            (list (if pre-cs "--case-sensitive" "--ignore-case")))
+                       (and hidden '("--hidden" "--no-ignore" "--exclude" ".git"))
+                       helm-rgfd-fd-extra-args
+                       (list "--" pre))))
+        (cond
+         ((and sh rg-prog (or (not multi) (helm-rgfd--rg-supports-pcre2-p rg-prog)))
+          (let* ((rg-flags
+                  (if multi
+                      (concat "-a --pcre2 "
+                              (if (helm-rgfd--all-ascii-p (append pos neg))
+                                  "--no-pcre2-unicode "
+                                "")
+                              "--color=never --null-data")
+                    "-a --color=never --null-data --smart-case"))
+                 (filter-pat
+                  (if multi
+                      (helm-rgfd--fd-multi-pcre2 pos neg style t)
+                    (or (car pos) pattern))))
+            (if out-file
+                (append
+                 (list sh "-c"
+                       (concat
+                        "out=$1; shift; [ -f \"$out\" ] || exit 0; "
+                        "errf=\"$out.rc\"; rg_prog=$1; shift; rg_pat=$1; shift; "
+                        "( \"$@\"; echo $? > \"$errf\" ) | "
+                        "\"$rg_prog\" " rg-flags " -e \"$rg_pat\" > \"$out\"; "
+                        "rgrc=$?; fdrc=$(cat \"$errf\" 2>/dev/null); rm -f \"$errf\"; "
+                        "[ \"${fdrc:-1}\" -ne 0 ] && exit \"$fdrc\"; "
+                        "[ \"$rgrc\" -le 1 ] && exit 0; exit \"$rgrc\"")
+                       "_" out-file rg-prog filter-pat program)
+                 fd-args)
+              (append
+               (list sh "-c"
+                     (concat
+                      "errf=$(mktemp); trap 'rm -f \"$errf\"' EXIT; "
+                      "rg_prog=$1; shift; rg_pat=$1; shift; "
+                      "( \"$@\"; echo $? > \"$errf\" ) | "
+                      "\"$rg_prog\" " rg-flags " -e \"$rg_pat\"; "
+                      "rgrc=$?; fdrc=$(cat \"$errf\" 2>/dev/null); "
+                      "[ \"${fdrc:-1}\" -ne 0 ] && exit \"$fdrc\"; "
+                      "[ \"$rgrc\" -le 1 ] && exit 0; exit \"$rgrc\"")
+                     "_" rg-prog filter-pat program)
+               fd-args))))
+         ((not multi)
+          (let ((args (funcall (helm-rgfd--tool-args tool)
+                               (or (car pos) pattern) hidden program)))
+            (if out-file
+                (append (list sh "-c"
+                              "out=$1; shift; [ -f \"$out\" ] || exit 0; exec \"$@\" > \"$out\""
+                              "_" out-file program)
+                        args)
+              (cons program args))))
+         (t
+          (error "Multi-term file search requires sh and rg with PCRE2 support")))))
+     ;; Single-term fast path (rg / other tools): exact v0.4 command.
+     ((not multi)
+      (let* ((term (or (car pos) pattern))
+             (args (funcall (helm-rgfd--tool-args tool) term hidden program)))
+        (if out-file
+            (append (list sh "-c"
+                          "out=$1; shift; [ -f \"$out\" ] || exit 0; exec \"$@\" > \"$out\""
+                          "_" out-file program)
+                    args)
+          (cons program args))))
+     ;; Multi-term rg: Rust regex for ordered without negation (linear time
+     ;; even on multi-MB minified lines), else single-process PCRE2 lookaheads.
+     ((eq name 'rg)
+      (let ((args
+             (cond
+              ((and (eq style 'ordered) (null neg))
+               (append
+                '("--no-heading" "--line-number" "--column" "--null"
+                  "--line-buffered" "--color=never")
+                (and helm-rgfd-max-columns
+                     (list (format "--max-columns=%d" helm-rgfd-max-columns)
+                           "--max-columns-preview"))
+                (and hidden '("--hidden" "--no-ignore" "--glob=!.git"))
+                helm-rgfd-rg-extra-args
+                (list "-e" (mapconcat #'helm-rgfd--term-case-wrap pos ".*?")
+                      "--" ".")))
+              ((helm-rgfd--rg-supports-pcre2-p program)
+               (helm-rgfd--rg-multi-args pos neg style hidden))
+              (t
+               (error "Multi-term content search requires rg with PCRE2 support")))))
+        (if out-file
+            (append (list sh "-c"
+                          "out=$1; shift; [ -f \"$out\" ] || exit 0; exec \"$@\" > \"$out\""
+                          "_" out-file program)
+                    args)
+          (cons program args))))
+     (t
+      (let ((args (funcall (helm-rgfd--tool-args tool) pattern hidden program)))
+        (if out-file
+            (append (list sh "-c"
+                          "out=$1; shift; [ -f \"$out\" ] || exit 0; exec \"$@\" > \"$out\""
+                          "_" out-file program)
+                    args)
+          (cons program args)))))))
+
 (defun helm-rgfd--start-search (session name pattern previous)
   "Start the tool NAME searching PATTERN for SESSION; return the search.
 PREVIOUS is the search it replaces, whose visible page is shown
 until the new one has results."
-  (let* ((tool (helm-rgfd--tool name))
-         (sh (helm-rgfd--sh-program))
-         (out-file (and sh (ignore-errors (make-temp-file "helm-rgfd-out-"))))
-         (buf (unless out-file (helm-rgfd--make-buffer name)))
+  (let* ((sh (helm-rgfd--sh-program))
+         (parsed (helm-rgfd--parse-pattern pattern))
+         (multi (helm-rgfd--multi-term-p parsed))
+         (bad-term (and multi
+                        (cl-find-if-not #'helm-rgfd--balanced-parens-p
+                                        (append (car parsed) (cdr parsed)))))
+         (out-file (and (not bad-term) sh
+                        (ignore-errors (make-temp-file "helm-rgfd-out-"))))
+         (buf (unless (or bad-term out-file) (helm-rgfd--make-buffer name)))
          (search (helm-rgfd--search-create
                   :tool name :pattern pattern
+                  :match-style (helm-rgfd--session-match-style session)
                   :buffer buf :file out-file
                   :index (and out-file (helm-rgfd--make-index))
                   :index-len (if out-file 1 0)
@@ -1629,56 +2076,55 @@ until the new one has results."
                                  (helm-rgfd--search-page
                                   previous (helm-rgfd--session-root session)))))
          (program (helm-rgfd--program session name))
-         (args (funcall (helm-rgfd--tool-args tool) pattern
-                        (helm-rgfd--session-hidden session) program))
          (default-directory (helm-rgfd--session-root session))
          (process-environment (cons "TERM=dumb" process-environment))
          ;; Read output as soon as it arrives (no adaptive delays).
          (process-adaptive-read-buffering nil))
-    (condition-case err
-        (let* ((stderr (make-pipe-process
-                        :name (format "helm-rgfd-%s-stderr" name)
-                        :buffer nil :noquery t
-                        :coding 'utf-8-unix
-                        :filter (lambda (_proc out)
-                                  ;; Only the first line is shown.
-                                  (let ((old (or (helm-rgfd--search-error search)
-                                                 "")))
-                                    (when (< (length old) 4096)
-                                      (setf (helm-rgfd--search-error search)
-                                            (concat old out)))))
-                        :sentinel #'ignore))
-               (cmd (if out-file
-                        (append (list sh "-c"
-                                      "out=$1; shift; [ -f \"$out\" ] || exit 0; exec \"$@\" > \"$out\""
-                                      "_" out-file program)
-                                args)
-                      (cons program args)))
-               (proc (progn
-                       (setf (helm-rgfd--search-stderr-process search) stderr)
-                       (make-process
-                        :name (format "helm-rgfd-%s" name)
-                        :buffer buf
-                        :command cmd
-                        :connection-type 'pipe
-                        :noquery t
-                        :coding 'binary
-                        :stderr stderr
-                        :filter (if out-file
-                                    #'ignore
-                                  (lambda (proc out)
-                                    (helm-rgfd--filter session search proc out)))
-                        :sentinel (lambda (proc event)
-                                    (helm-rgfd--sentinel
-                                     session search proc event))))))
-          (setf (helm-rgfd--search-process search) proc)
-          (when out-file
-            (helm-rgfd--ensure-monitor session t)))
-      (error
-       (helm-rgfd--stop-search search 'error)
-       (setf (helm-rgfd--search-status search) 'error
-             (helm-rgfd--search-error search) (error-message-string err)
-             (helm-rgfd--search-end-time search) (float-time))))
+    (if bad-term
+        (setf (helm-rgfd--search-status search) 'error
+              (helm-rgfd--search-error search)
+              (format "regex parse error: unbalanced parentheses in %s" bad-term)
+              (helm-rgfd--search-end-time search) (float-time))
+      (condition-case err
+          (let* ((cmd (helm-rgfd--build-command
+                       session name program pattern out-file sh))
+                 (stderr (make-pipe-process
+                          :name (format "helm-rgfd-%s-stderr" name)
+                          :buffer nil :noquery t
+                          :coding 'utf-8-unix
+                          :filter (lambda (_proc out)
+                                    ;; Only the first line is shown.
+                                    (let ((old (or (helm-rgfd--search-error search)
+                                                   "")))
+                                      (when (< (length old) 4096)
+                                        (setf (helm-rgfd--search-error search)
+                                              (concat old out)))))
+                          :sentinel #'ignore))
+                 (proc (progn
+                         (setf (helm-rgfd--search-stderr-process search) stderr)
+                         (make-process
+                          :name (format "helm-rgfd-%s" name)
+                          :buffer buf
+                          :command cmd
+                          :connection-type 'pipe
+                          :noquery t
+                          :coding 'binary
+                          :stderr stderr
+                          :filter (if out-file
+                                      #'ignore
+                                    (lambda (proc out)
+                                      (helm-rgfd--filter session search proc out)))
+                          :sentinel (lambda (proc event)
+                                      (helm-rgfd--sentinel
+                                       session search proc event))))))
+            (setf (helm-rgfd--search-process search) proc)
+            (when out-file
+              (helm-rgfd--ensure-monitor session t)))
+        (error
+         (helm-rgfd--stop-search search 'error t)
+         (setf (helm-rgfd--search-status search) 'error
+               (helm-rgfd--search-error search) (error-message-string err)
+               (helm-rgfd--search-end-time search) (float-time)))))
     search))
 
 (defun helm-rgfd--stop-searches (session &optional status kill-buffers)
@@ -1693,7 +2139,7 @@ When KILL-BUFFERS is non-nil, also kill each search's buffer."
   ;; input event interrupt us between starting a process and
   ;; recording it.
   (let ((inhibit-quit t)
-        (long-enough (>= (length pattern) helm-rgfd-min-input-length))
+        (long-enough (helm-rgfd--pattern-long-enough-p pattern))
         (old-searches (helm-rgfd--session-searches session)))
     ;; Stop running processes immediately, but keep buffers momentarily
     ;; so narrowing and previous-page snapshots can read them.
@@ -1706,7 +2152,9 @@ When KILL-BUFFERS is non-nil, also kill each search's buffer."
                (cons name
                      (and long-enough
                           (helm-rgfd--program session name)
-                          (or (and (helm-rgfd--narrowable-p old pattern)
+                          (or (and (helm-rgfd--narrowable-p
+                                    old pattern
+                                    (helm-rgfd--session-match-style session))
                                    (helm-rgfd--narrow-search session old pattern))
                               (helm-rgfd--start-search
                                session name pattern old))))))
@@ -1824,10 +2272,13 @@ Start new searches when the pattern changed."
                  'helm-rgfd-status)))
     (concat title
             (if (eq name (car (helm-rgfd--session-tools session)))
-                (format " in %s%s"
+                (format " in %s%s%s"
                         (abbreviate-file-name (helm-rgfd--session-root session))
                         (if (helm-rgfd--session-hidden session)
                             " (with hidden and ignored files)"
+                          "")
+                        (if (eq (helm-rgfd--session-match-style session) 'ordered)
+                            " [ordered]"
                           ""))
               "")
             (if search
@@ -2273,10 +2724,27 @@ preserving the current selection."
       (helm-beginning-of-buffer))))
 (put 'helm-rgfd-beginning-of-buffer 'helm-only t)
 
+(defun helm-rgfd-toggle-match-style ()
+  "Toggle the session between `any-order' and `ordered' multi-term matching."
+  (interactive)
+  (with-helm-alive-p
+    (let* ((src (helm-get-current-source))
+           (session (assoc-default 'helm-rgfd-session src)))
+      (when session
+        (let ((next (if (eq (helm-rgfd--session-match-style session) 'ordered)
+                        'any-order
+                      'ordered)))
+          (setf (helm-rgfd--session-match-style session) next)
+          (helm-rgfd--set-pattern session helm-pattern)
+          (helm-rgfd--schedule-refresh session)
+          (message "helm-rgfd match style: %s" next))))))
+(put 'helm-rgfd-toggle-match-style 'helm-only t)
+
 (defvar helm-rgfd-map
   (let ((map (make-sparse-keymap)))
     (set-keymap-parent map helm-map)
     (define-key map (kbd "C-c o") #'helm-rgfd-run-other-window)
+    (define-key map (kbd "C-c m") #'helm-rgfd-toggle-match-style)
     (define-key map (kbd "C-c >") #'helm-rgfd-last-page)
     (define-key map (kbd "C-c <") #'helm-rgfd-first-page)
     (define-key map [remap helm-end-of-buffer] #'helm-rgfd-end-of-buffer)
@@ -2353,7 +2821,8 @@ HIDDEN non-nil means include hidden and ignored files."
                                                    (helm-rgfd--tool name)))
                            when program collect (cons name program))))
     (helm-rgfd--session-create
-     :root root :hidden hidden :programs programs
+     :root root :hidden hidden :match-style helm-rgfd-match-style
+     :programs programs
      :tools (mapcar #'car programs))))
 
 (defun helm-rgfd--minibuffer-setup ()

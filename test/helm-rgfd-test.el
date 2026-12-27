@@ -468,13 +468,15 @@ git work tree (an empty .git directory) so ignore files apply."
 (defconst helm-rgfd-test--queries
   '("render" "Render" "RENDER" "re" "a.b" "a\\.b" "foo\\(" "foo(bar)" "x\\+y"
     "\\[abc\\]" "^start" "end$" "fo+" "b.r" "caf\u00e9" "CAF\u00c9" "\u4e2d\u6587"
-    "\U0001F600" "foo bar" "-x" "\\.txt$" "name" "deep" "line" "zzz_nothing"
+    "\U0001F600" "foo\\ bar" "-x" "\\.txt$" "name" "deep" "line" "zzz_nothing"
     "re.der" "[Rr]ender" "\\bend\\b" "\u00e9e")
   "Queries of the property tests, including regexp operators.")
 
 (defun helm-rgfd-test--direct-rg (root pattern hidden)
   "Run rg directly for PATTERN in ROOT; return (REL LINE COL TEXT) list."
-  (let ((default-directory root) res)
+  (let ((default-directory root)
+        (pat (or (car (car (helm-rgfd--parse-pattern pattern))) pattern))
+        res)
     (with-temp-buffer
       (let ((coding-system-for-read 'utf-8-unix))
         (apply #'call-process (helm-rgfd--rg-program) nil t nil
@@ -484,7 +486,7 @@ git work tree (an empty .git directory) so ignore files apply."
                             (list (format "--max-columns=%d" helm-rgfd-max-columns)
                                   "--max-columns-preview"))
                        (and hidden '("--hidden" "--no-ignore" "--glob=!.git"))
-                       (list "-e" pattern "--" "."))))
+                       (list "-e" pat "--" "."))))
       (goto-char (point-min))
       (while (re-search-forward "^\\(?:\\./\\)?\\([^\0]*\\)\0\\([0-9]+\\):\\([0-9]+\\):\\(.*\\)$" nil t)
         (push (list (match-string 1) (string-to-number (match-string 2))
@@ -494,16 +496,21 @@ git work tree (an empty .git directory) so ignore files apply."
     res))
 
 (defun helm-rgfd-test--direct-fd (root pattern hidden)
-  "Run fd directly for PATTERN in ROOT; return relative names."
-  (let ((default-directory root))
+  "Run fd + rg --null-data directly on relative paths in ROOT."
+  (let ((default-directory root)
+        (pat (or (car (car (helm-rgfd--parse-pattern pattern))) pattern)))
     (with-temp-buffer
       (let ((coding-system-for-read 'utf-8-unix))
         (apply #'call-process (helm-rgfd--fd-program) nil t nil
-               (append '("--color=never" "--print0" "--type" "f" "--type" "l")
+               (append '("--color=never" "--print0" "--strip-cwd-prefix"
+                         "--type" "f" "--type" "l")
                        (and hidden '("--hidden" "--no-ignore" "--exclude" ".git"))
-                       (list "--" pattern))))
-      (mapcar #'helm-rgfd--relative
-              (split-string (buffer-string) "\0" t)))))
+                       (list "--" "")))
+        (let ((code (call-process-region
+                     (point-min) (point-max) (helm-rgfd--rg-program) t t nil
+                     "-a" "--color=never" "--null-data" "--smart-case" "-e" pat)))
+          (when (memq code '(0 1))
+            (split-string (buffer-string) "\0" t)))))))
 
 (defun helm-rgfd-test--ours-rg (session root)
   "Return the rg results of SESSION in ROOT as (REL LINE COL TEXT)."
@@ -949,6 +956,11 @@ Return all final parsed candidates."
             (helm-rgfd-test--wait session)
             (should (helm-rgfd--search-narrowed (helm-rgfd--search-of session 'rg)))
             (should (= (nth 2 (cdr (car (helm-rgfd-test--all session 'rg)))) 8))
+            ;; Multi-term rg --pcre2 must also match after raw non-UTF-8 bytes.
+            (let ((helm-rgfd-narrow nil))
+              (helm-rgfd--set-pattern session "needle here !nope")
+              (helm-rgfd-test--wait session)
+              (should (= (helm-rgfd--search-count (helm-rgfd--search-of session 'rg)) 1)))
             (let (buf)
               (unwind-protect
                   (save-window-excursion
@@ -1083,6 +1095,138 @@ Return all final parsed candidates."
                            (list (expand-file-name "a.txt" root)
                                  (expand-file-name "b.txt" root)))))
         (helm-rgfd--session-stop session)))))
+
+(ert-deftest helm-rgfd-test-parse-pattern-and-parens ()
+  "Multi-term tokenizer handles spaces, escaping, negation and paren balance."
+  (should (equal (helm-rgfd--parse-pattern "render") '(("render"))))
+  (should (equal (helm-rgfd--parse-pattern "render alpha") '(("render" "alpha"))))
+  (should (equal (helm-rgfd--parse-pattern "  render   alpha  ") '(("render" "alpha"))))
+  (should (equal (helm-rgfd--parse-pattern "foo\\ bar") '(("foo bar"))))
+  (should (equal (helm-rgfd--parse-pattern "foo\\\\ bar") '(("foo\\\\" "bar"))))
+  (should (equal (helm-rgfd--parse-pattern "render !test") '(("render") . ("test"))))
+  (should (equal (helm-rgfd--parse-pattern "render !") '(("render"))))
+  (should (equal (helm-rgfd--parse-pattern "\\!render") '(("!render"))))
+  (should (equal (helm-rgfd--parse-pattern "!!foo") '(nil . ("!foo"))))
+  (should (equal (helm-rgfd--parse-pattern "") '(nil)))
+  (should (equal (helm-rgfd--parse-pattern "   !  ") '(nil)))
+  (should (helm-rgfd--balanced-parens-p "(a|b)"))
+  (should (helm-rgfd--balanced-parens-p "[)]"))
+  (should (helm-rgfd--balanced-parens-p "foo\\("))
+  (should-not (helm-rgfd--balanced-parens-p "a("))
+  (should-not (helm-rgfd--balanced-parens-p "b)"))
+  (should-not (helm-rgfd--balanced-parens-p "[unclosed")))
+
+(ert-deftest helm-rgfd-test-multi-term-any-order-and-ordered ()
+  "Multi-term any-order is permutation-invariant; ordered respects order."
+  (helm-rgfd-test--with-tree root
+      '(("src/alpha_render.c" . "alpha then render\nrender then alpha\nalpha only\nRender ALPHA\nfoo bar literal\nbar foo reversed\n")
+        ("src/render_alpha.h" . "plain\n")
+        ("src/alpha_only.c" . "alpha\n"))
+    ;; Any-order: permuting terms gives identical sets for both rg and fd.
+    (let ((helm-rgfd-match-style 'any-order))
+      (let ((s1 (helm-rgfd-test--search root "alpha render"))
+            (s2 (helm-rgfd-test--search root "render alpha")))
+        (unwind-protect
+            (progn
+              (should (= (helm-rgfd--search-count (helm-rgfd--search-of s1 'rg)) 3))
+              (should (equal (mapcar (lambda (c) (list (nth 0 (cdr c)) (nth 1 (cdr c))))
+                                     (helm-rgfd-test--all s1 'rg))
+                             (mapcar (lambda (c) (list (nth 0 (cdr c)) (nth 1 (cdr c))))
+                                     (helm-rgfd-test--all s2 'rg))))
+              (should (= (helm-rgfd--search-count (helm-rgfd--search-of s1 'fd)) 2))
+              (should (equal (helm-rgfd-test--reals s1 'fd)
+                             (helm-rgfd-test--reals s2 'fd))))
+          (helm-rgfd--session-stop s1)
+          (helm-rgfd--session-stop s2)))
+      ;; Per-term smart-case: ALPHA is case-sensitive, render is case-insensitive.
+      (let ((s (helm-rgfd-test--search root "render ALPHA")))
+        (unwind-protect
+            (progn
+              (should (= (helm-rgfd--search-count (helm-rgfd--search-of s 'rg)) 1))
+              (should (= (nth 1 (cdr (car (helm-rgfd-test--all s 'rg)))) 4)))
+          (helm-rgfd--session-stop s)))
+      ;; Negation: alpha !render excludes lines/files with render.
+      (let ((s (helm-rgfd-test--search root "alpha !render")))
+        (unwind-protect
+            (progn
+              (should (= (helm-rgfd--search-count (helm-rgfd--search-of s 'rg)) 2))
+              (should (equal (helm-rgfd-test--reals s 'fd)
+                             (list (expand-file-name "src/alpha_only.c" root)))))
+          (helm-rgfd--session-stop s)))
+      ;; Escaped literal space: foo\ bar matches only "foo bar", not "bar foo".
+      (let ((s (helm-rgfd-test--search root "foo\\ bar")))
+        (unwind-protect
+            (progn
+              (should (= (helm-rgfd--search-count (helm-rgfd--search-of s 'rg)) 1))
+              (should (= (nth 1 (cdr (car (helm-rgfd-test--all s 'rg)))) 5)))
+          (helm-rgfd--session-stop s)))
+      ;; Cross-term unbalanced parens rejected as error.
+      (let ((s (helm-rgfd-test--search root "a( b)")))
+        (unwind-protect
+            (progn
+              (should (eq (helm-rgfd--search-status (helm-rgfd--search-of s 'rg)) 'error))
+              (should (eq (helm-rgfd--search-status (helm-rgfd--search-of s 'fd)) 'error)))
+          (helm-rgfd--session-stop s))))
+    ;; Ordered mode: "alpha render" matches only alpha...render (lines 1 and 4? line 4 is Render ALPHA -> NO!).
+    (let ((helm-rgfd-match-style 'ordered))
+      (let ((s (helm-rgfd-test--search root "alpha render")))
+        (unwind-protect
+            (progn
+              (should (= (helm-rgfd--search-count (helm-rgfd--search-of s 'rg)) 1))
+              (should (= (nth 1 (cdr (car (helm-rgfd-test--all s 'rg)))) 1))
+              (should (equal (helm-rgfd-test--reals s 'fd)
+                             (list (expand-file-name "src/alpha_render.c" root))))
+              (should (string-match-p "\\[ordered\\]"
+                                      (helm-rgfd--header s 'rg "Content (rg)"))))
+          (helm-rgfd--session-stop s))))))
+
+(ert-deftest helm-rgfd-test-fd-relative-full-path-excludes-parent ()
+  "File-name search matches the relative path, never parent directories above root."
+  (let* ((base (make-temp-file "helm-rgfd-parenttok-" t))
+         (root (file-name-as-directory (expand-file-name "proj" base))))
+    (unwind-protect
+        (progn
+          (make-directory (expand-file-name "sub_dir" root) t)
+          (with-temp-file (expand-file-name "plain.txt" root) (insert "x\n"))
+          (with-temp-file (expand-file-name "sub_dir/file.txt" root) (insert "x\n"))
+          ;; Parent dir name ("parenttok") must NOT match files inside root.
+          (let ((s (helm-rgfd-test--search root "parenttok")))
+            (unwind-protect
+                (should-not (helm-rgfd-test--reals s 'fd))
+              (helm-rgfd--session-stop s)))
+          ;; Relative subdir ("sub_dir") DOES match, and ^sub_dir anchor works.
+          (let ((s (helm-rgfd-test--search root "^sub_dir")))
+            (unwind-protect
+                (should (equal (helm-rgfd-test--reals s 'fd)
+                               (list (expand-file-name "sub_dir/file.txt" root))))
+              (helm-rgfd--session-stop s)))
+          ;; Multi-term subdir + basename matches relative path cleanly.
+          (let ((s (helm-rgfd-test--search root "sub_dir file")))
+            (unwind-protect
+                (should (equal (helm-rgfd-test--reals s 'fd)
+                               (list (expand-file-name "sub_dir/file.txt" root))))
+              (helm-rgfd--session-stop s))))
+      (delete-directory base t))))
+
+(ert-deftest helm-rgfd-test-fd-pipeline-no-orphans-or-rc-leaks ()
+  "Stopping multi-term fd pipelines mid-flight leaves no orphans or .rc files."
+  (helm-rgfd-test--with-tree root
+      (cl-loop for i below 2000
+               collect (cons (format "d%02d/item_%04d.txt" (% i 20) i) "x\n"))
+    (let* ((tmp (make-temp-file "helm-rgfd-rctest-" t))
+           (temporary-file-directory tmp)
+           (session (helm-rgfd-test--session root)))
+      (unwind-protect
+          (progn
+            (dolist (p '("d0 item" "d1 item" "item !d0" "d0 item !00"))
+              (helm-rgfd--set-pattern session p)
+              (accept-process-output nil 0.002))
+            (helm-rgfd--session-stop session)
+            (sleep-for 0.05)
+            (should-not (helm-rgfd-test--our-processes))
+            (should-not (directory-files tmp nil "\\`helm-rgfd-")))
+        (helm-rgfd--session-stop session)
+        (delete-directory tmp t)))))
 
 (provide 'helm-rgfd-test)
 ;;; helm-rgfd-test.el ends here

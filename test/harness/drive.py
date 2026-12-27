@@ -112,7 +112,8 @@ class Session:
                    XDG_DATA_HOME=os.path.join(self.home, ".local/share"),
                    PROBE_DIR=self.dir, PROBE_ROOT=self.root,
                    PROBE_COMMAND=self.command)
-        args = [os.environ["RGFD_EMACS"], "-Q", "--geometry", "180x55+0+0"]
+        args = [os.environ["RGFD_EMACS"], "-Q", "--geometry", "180x55+0+0",
+                "--eval", "(setq native-comp-jit-compilation nil)"]
         for d in filter(None, os.environ.get("RGFD_LOADPATH", "").split(":")):
             args += ["-L", d]
         args += ["-L", HERE, "-l", os.path.join(HERE, "rgfd-probe.el")]
