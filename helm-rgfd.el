@@ -273,6 +273,7 @@ cheaper than several times in the middle.")
   (index nil)          ; vector of 0-based byte offsets at stride multiples
   (index-len 0)        ; number of valid entries in index
   (scan-timer nil)     ; timer for chunked post-exit file scanning
+  (last-poll 0.0)      ; timestamp of last monitor poll for this search
   (count 0)            ; number of complete records
   (counted-pos 1)      ; buffer position up to which separators were scanned
   (counted-end 1)      ; exact buffer position right after the count-th sep
@@ -896,11 +897,13 @@ Return (NEW-VEC . (1+ LEN))."
   (cons vec (1+ len)))
 
 (defun helm-rgfd--scan-file-chunk (file sep file-pos count file-end
-                                        index index-len limit-bytes)
+                                        index index-len limit-bytes
+                                        &optional file-size)
   "Scan up to LIMIT-BYTES of FILE from FILE-POS for separator SEP.
 COUNT, FILE-END, INDEX and INDEX-LEN are the current scan state.
+When FILE-SIZE is non-nil, reuse it instead of calling `file-attributes'.
 Return (NEW-POS NEW-COUNT NEW-END NEW-INDEX NEW-INDEX-LEN)."
-  (let* ((size (or (helm-rgfd--file-size file) 0))
+  (let* ((size (or file-size (helm-rgfd--file-size file) 0))
          (read-end (min size (+ file-pos limit-bytes)))
          (stride helm-rgfd--index-stride)
          (nl-p (eq (aref sep 0) ?\n)))
@@ -1653,10 +1656,12 @@ SEARCH's data buffer and output file."
       (setf (helm-rgfd--search-buffer search) nil
             (helm-rgfd--search-file search) nil))))
 
-(defun helm-rgfd--overflow-p (search &optional buf)
+(defun helm-rgfd--overflow-p (search &optional buf file-size)
   "Return non-nil if SEARCH exceeded a memory-safety limit.
-BUF is optional (used for buffer-backed searches)."
+BUF is optional (used for buffer-backed searches).  When FILE-SIZE
+is non-nil, reuse it instead of calling `file-attributes'."
   (let ((bytes (cond
+                (file-size file-size)
                 ((helm-rgfd--search-file search)
                  (or (helm-rgfd--file-size (helm-rgfd--search-file search)) 0))
                 ((buffer-live-p buf) (buffer-size buf))
@@ -1690,7 +1695,8 @@ Return non-nil if new bytes were scanned or overflow occurred."
                           (or (helm-rgfd--search-index search)
                               (helm-rgfd--make-index))
                           (max 1 (helm-rgfd--search-index-len search))
-                          helm-rgfd--scan-chunk)))
+                          helm-rgfd--scan-chunk
+                          size)))
               (setf (helm-rgfd--search-file-pos search) (nth 0 scan)
                     (helm-rgfd--search-count search) (nth 1 scan)
                     (helm-rgfd--search-file-end search) (nth 2 scan)
@@ -1700,7 +1706,7 @@ Return non-nil if new bytes were scanned or overflow occurred."
                          (null (helm-rgfd--search-first-time search)))
                 (setf (helm-rgfd--search-first-time search) (float-time)))
               (when (and (eq (helm-rgfd--search-status search) 'running)
-                         (helm-rgfd--overflow-p search))
+                         (helm-rgfd--overflow-p search nil size))
                 (helm-rgfd--stop-search search 'overflow)
                 (setf (helm-rgfd--search-end-time search) (float-time)))
               t)))))))
@@ -1763,8 +1769,14 @@ Return non-nil if new bytes were seen."
       (dolist (search (helm-rgfd--all-searches session))
         (when (and (eq (helm-rgfd--search-status search) 'running)
                    (not (timerp (helm-rgfd--search-scan-timer search))))
-          (when (helm-rgfd--poll-buffer search)
-            (setq changed t))
+          ;; While another tool still has 0 matches (5 ms fast-poll mode),
+          ;; throttle already-streaming searches to 50 ms so large floods
+          ;; are not scanned 10x more often than needed.
+          (when (or (= (helm-rgfd--search-count search) 0)
+                    (>= (- now (helm-rgfd--search-last-poll search)) 0.05))
+            (setf (helm-rgfd--search-last-poll search) now)
+            (when (helm-rgfd--poll-buffer search)
+              (setq changed t)))
           (when (and (eq (helm-rgfd--search-status search) 'running)
                      (process-live-p (helm-rgfd--search-process search)))
             (setq running t)

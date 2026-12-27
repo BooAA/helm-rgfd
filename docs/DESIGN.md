@@ -444,6 +444,11 @@ Rejected in v0.5 measurements:
   searches between normal 80–100 ms keystrokes, regressing `rapid10` input
   lag p95 from 8.3 → 37.9 ms (+357%, p = 0.012) and CPU +314%; `0.1` s is
   kept.
+- **External paging/counting daemon ("Emacs only UI"):** considered and not
+  pursued — the file-backed design with 512 KiB `forward-line` stride
+  indexing already keeps every main-thread call under 4 ms and meets input-lag
+  targets even on multi-million-file trees, so an external daemon would add
+  complexity without meaningful gain.
 
 All complete queries report exact totals matching direct `rg | wc -l` and
 `fd --full-path | wc -l`, and `C-c >` / `M->` jumps directly to the exact
