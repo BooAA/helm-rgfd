@@ -314,12 +314,15 @@ cheaper than several times in the middle.")
        (memq (helm-rgfd--search-status search) '(running sorting))))
 
 (defmacro helm-rgfd--with-gc-headroom (&rest body)
-  "Run BODY with `gc-cons-threshold' raised to `helm-rgfd--gc-cons-threshold'."
+  "Run BODY with GC thresholds raised to `helm-rgfd--gc-cons-threshold'."
   (declare (indent 0) (debug t))
   `(let ((gc-cons-threshold (if helm-rgfd--gc-cons-threshold
                                 (max gc-cons-threshold
                                      helm-rgfd--gc-cons-threshold)
-                              gc-cons-threshold)))
+                              gc-cons-threshold))
+         (gc-cons-percentage (if helm-rgfd--gc-cons-threshold
+                                 (max gc-cons-percentage 0.5)
+                               gc-cons-percentage)))
      ,@body))
 
 (defun helm-rgfd--make-buffer (name)
@@ -1971,12 +1974,13 @@ the initial pattern."
     (helm-set-local-variable 'helm-input-idle-delay helm-rgfd-input-idle-delay
                              'helm-allow-mouse helm-rgfd-allow-mouse)
     (unwind-protect
-        (let ((default-directory root))
-          (helm :sources sources
-                :buffer helm-rgfd-buffer
-                :prompt (if hidden "rg/fd (all files): " "rg/fd: ")
-                :input input
-                :truncate-lines t))
+        (helm-rgfd--with-gc-headroom
+          (let ((default-directory root))
+            (helm :sources sources
+                  :buffer helm-rgfd-buffer
+                  :prompt (if hidden "rg/fd (all files): " "rg/fd: ")
+                  :input input
+                  :truncate-lines t)))
       (helm-rgfd--session-stop session)
       (helm-rgfd--kill-previews session))))
 
