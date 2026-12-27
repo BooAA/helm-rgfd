@@ -203,18 +203,20 @@ git work tree (an empty .git directory) so ignore files apply."
   (helm-rgfd-test--with-tree root
       '(("u.txt" . "first\nh\u00e9ll\u00f6 w\u00f6rld needle here\n"))
     ;; Take the column from rg itself: it is a byte offset.
-    (let* ((session (helm-rgfd-test--search root "needle"))
-           (cand (cdr (car (helm-rgfd-test--all session 'rg)))))
-      (should (equal (nth 1 cand) 2))
-      (should (> (nth 2 cand) (length "h\u00e9ll\u00f6 w\u00f6rld ")))
-      (let ((buf nil))
-        (unwind-protect
-            (save-window-excursion
-              (helm-rgfd--visit-match cand #'find-file)
-              (setq buf (current-buffer))
-              (should (equal (buffer-file-name) (expand-file-name "u.txt" root)))
-              (should (looking-at "needle")))
-          (when buf (kill-buffer buf)))))))
+    (let* ((session (helm-rgfd-test--search root "needle")))
+      (unwind-protect
+          (let ((cand (cdr (car (helm-rgfd-test--all session 'rg)))))
+            (should (equal (nth 1 cand) 2))
+            (should (> (nth 2 cand) (length "h\u00e9ll\u00f6 w\u00f6rld ")))
+            (let ((buf nil))
+              (unwind-protect
+                  (save-window-excursion
+                    (helm-rgfd--visit-match cand #'find-file)
+                    (setq buf (current-buffer))
+                    (should (equal (buffer-file-name) (expand-file-name "u.txt" root)))
+                    (should (looking-at "needle")))
+                (when buf (kill-buffer buf)))))
+        (helm-rgfd--session-stop session)))))
 
 (ert-deftest helm-rgfd-test-preview-buffers-killed ()
   (helm-rgfd-test--with-tree root '(("a.txt" . "a\n") ("b.txt" . "b\n"))
@@ -243,15 +245,18 @@ git work tree (an empty .git directory) so ignore files apply."
         ("src/needle_file.h" . "nothing\n")
         ("doc/readme.txt" . "a needle\nand another needle\n"))
     (let ((session (helm-rgfd-test--search root "needle")))
-      (should (equal (helm-rgfd-test--reals session 'rg)
-                     (list (list (expand-file-name "doc/readme.txt" root) 1 3)
-                           (list (expand-file-name "doc/readme.txt" root) 2 13)
-                           (list (expand-file-name "src/alpha.c" root) 1 5))))
-      (should (equal (helm-rgfd-test--reals session 'fd)
-                     (list (expand-file-name "src/needle_file.h" root))))
-      (should (eq (helm-rgfd--search-status (helm-rgfd--search-of session 'rg)) 'done))
-      (should (eq (helm-rgfd--search-status (helm-rgfd--search-of session 'fd)) 'done))
-      (should-not (helm-rgfd-test--our-processes)))))
+      (unwind-protect
+          (progn
+            (should (equal (helm-rgfd-test--reals session 'rg)
+                           (list (list (expand-file-name "doc/readme.txt" root) 1 3)
+                                 (list (expand-file-name "doc/readme.txt" root) 2 13)
+                                 (list (expand-file-name "src/alpha.c" root) 1 5))))
+            (should (equal (helm-rgfd-test--reals session 'fd)
+                           (list (expand-file-name "src/needle_file.h" root))))
+            (should (eq (helm-rgfd--search-status (helm-rgfd--search-of session 'rg)) 'done))
+            (should (eq (helm-rgfd--search-status (helm-rgfd--search-of session 'fd)) 'done))
+            (should-not (helm-rgfd-test--our-processes)))
+        (helm-rgfd--session-stop session)))))
 
 (ert-deftest helm-rgfd-test-short-pattern ()
   (helm-rgfd-test--with-tree root '(("a.txt" . "a\n"))
@@ -301,34 +306,44 @@ git work tree (an empty .git directory) so ignore files apply."
         (".hidden/hidden_token.txt" . "token\n"))
     (let ((normal (helm-rgfd-test--search root "token"))
           (all (helm-rgfd-test--search root "token" t)))
-      (should (equal (mapcar #'car (helm-rgfd-test--reals normal 'rg))
-                     (list (expand-file-name "visible.txt" root))))
-      (should-not (helm-rgfd-test--reals normal 'fd))
-      (should (equal (mapcar #'car (helm-rgfd-test--reals all 'rg))
-                     (list (expand-file-name ".hidden/hidden_token.txt" root)
-                           (expand-file-name "out/ignored_token.txt" root)
-                           (expand-file-name "visible.txt" root))))
-      (should (equal (helm-rgfd-test--reals all 'fd)
-                     (list (expand-file-name ".hidden/hidden_token.txt" root)
-                           (expand-file-name "out/ignored_token.txt" root)))))))
+      (unwind-protect
+          (progn
+            (should (equal (mapcar #'car (helm-rgfd-test--reals normal 'rg))
+                           (list (expand-file-name "visible.txt" root))))
+            (should-not (helm-rgfd-test--reals normal 'fd))
+            (should (equal (mapcar #'car (helm-rgfd-test--reals all 'rg))
+                           (list (expand-file-name ".hidden/hidden_token.txt" root)
+                                 (expand-file-name "out/ignored_token.txt" root)
+                                 (expand-file-name "visible.txt" root))))
+            (should (equal (helm-rgfd-test--reals all 'fd)
+                           (list (expand-file-name ".hidden/hidden_token.txt" root)
+                                 (expand-file-name "out/ignored_token.txt" root)))))
+        (helm-rgfd--session-stop normal)
+        (helm-rgfd--session-stop all)))))
 
 (ert-deftest helm-rgfd-test-error-status ()
   (helm-rgfd-test--with-tree root '(("a.txt" . "a(b\n"))
     (let* ((session (helm-rgfd-test--search root "a(b"))
            (rg (helm-rgfd--search-of session 'rg)))
-      (should (eq (helm-rgfd--search-status rg) 'error))
-      (should (string-match-p "regex" (helm-rgfd--status-string rg)))
-      (should-not (helm-rgfd-test--our-processes)))))
+      (unwind-protect
+          (progn
+            (should (eq (helm-rgfd--search-status rg) 'error))
+            (should (string-match-p "regex" (helm-rgfd--status-string rg)))
+            (should-not (helm-rgfd-test--our-processes)))
+        (helm-rgfd--session-stop session)))))
 
 (ert-deftest helm-rgfd-test-missing-program ()
   (helm-rgfd-test--with-tree root '(("a.txt" . "abc\n"))
     (let ((session (helm-rgfd-test--session root)))
-      (setf (alist-get 'rg (helm-rgfd--session-programs session)) "/nonexistent/rg")
-      (helm-rgfd--set-pattern session "abc")
-      (helm-rgfd-test--wait session)
-      (should (eq (helm-rgfd--search-status (helm-rgfd--search-of session 'rg))
-                  'error))
-      (should-not (helm-rgfd-test--our-processes)))))
+      (unwind-protect
+          (progn
+            (setf (alist-get 'rg (helm-rgfd--session-programs session)) "/nonexistent/rg")
+            (helm-rgfd--set-pattern session "abc")
+            (helm-rgfd-test--wait session)
+            (should (eq (helm-rgfd--search-status (helm-rgfd--search-of session 'rg))
+                        'error))
+            (should-not (helm-rgfd-test--our-processes)))
+        (helm-rgfd--session-stop session)))))
 
 (ert-deftest helm-rgfd-test-stale-processes-killed ()
   ;; A tree big enough that rg and fd are still running when the
@@ -369,18 +384,20 @@ git work tree (an empty .git directory) so ignore files apply."
 
 (ert-deftest helm-rgfd-test-refresh-matches ()
   (helm-rgfd-test--with-tree root '(("a/needle.txt" . "needle\n"))
-    (let* ((session (helm-rgfd-test--search root "needle"))
-           (helm-sources (list (helm-rgfd--make-source session 'rg)
-                               (helm-rgfd--make-source session 'fd)))
-           (helm-pattern "needle")
-           (helm-source-filter nil)
-           (matches (helm-rgfd--refresh-matches session)))
-      (should (equal (mapcar (lambda (l) (mapcar #'cdr l)) matches)
-                     (list (list (list (expand-file-name "a/needle.txt" root) 1 1))
-                           (list (expand-file-name "a/needle.txt" root)))))
-      ;; Sources filtered out by the user are skipped, as `helm-update' does.
-      (let ((helm-source-filter '("Files (fd)")))
-        (should (= (length (helm-rgfd--refresh-matches session)) 1))))))
+    (let* ((session (helm-rgfd-test--search root "needle")))
+      (unwind-protect
+          (let* ((helm-sources (list (helm-rgfd--make-source session 'rg)
+                                     (helm-rgfd--make-source session 'fd)))
+                 (helm-pattern "needle")
+                 (helm-source-filter nil)
+                 (matches (helm-rgfd--refresh-matches session)))
+            (should (equal (mapcar (lambda (l) (mapcar #'cdr l)) matches)
+                           (list (list (list (expand-file-name "a/needle.txt" root) 1 1))
+                                 (list (expand-file-name "a/needle.txt" root)))))
+            ;; Sources filtered out by the user are skipped, as `helm-update' does.
+            (let ((helm-source-filter '("Files (fd)")))
+              (should (= (length (helm-rgfd--refresh-matches session)) 1))))
+        (helm-rgfd--session-stop session)))))
 
 (ert-deftest helm-rgfd-test-paging-and-headers ()
   (helm-rgfd-test--with-tree root
@@ -741,12 +758,15 @@ Return all final parsed candidates."
   (helm-rgfd-test--with-tree root '(("x" . "x\n"))
     (let ((session (helm-rgfd-test--fake-rg-session
                     root "printf 'a.txt\\0001:1:kswap\\n'; kill -9 $$")))
-      (helm-rgfd--set-pattern session "kswap")
-      (helm-rgfd-test--wait session)
-      (let ((rg (helm-rgfd--search-of session 'rg)))
-        (should (eq (helm-rgfd--search-status rg) 'error))
-        (should (= (helm-rgfd--search-count rg) 1))
-        (should-not (helm-rgfd--narrowable-p rg "kswapd"))))))
+      (unwind-protect
+          (progn
+            (helm-rgfd--set-pattern session "kswap")
+            (helm-rgfd-test--wait session)
+            (let ((rg (helm-rgfd--search-of session 'rg)))
+              (should (eq (helm-rgfd--search-status rg) 'error))
+              (should (= (helm-rgfd--search-count rg) 1))
+              (should-not (helm-rgfd--narrowable-p rg "kswapd"))))
+        (helm-rgfd--session-stop session)))))
 
 (ert-deftest helm-rgfd-test-stopped-or-capped-search-not-narrowed ()
   (helm-rgfd-test--with-tree root
@@ -826,22 +846,68 @@ Return all final parsed candidates."
         (when (buffer-live-p buf) (kill-buffer buf))))))
 
 (ert-deftest helm-rgfd-test-buffers-killed-on-replace-and-stop ()
-  "Hidden buffers are killed when replaced or when the session stops."
+  "Search data (temp files and hidden buffers) are freed on replace and stop."
   (let ((before (helm-rgfd-test--our-buffers)))
     (helm-rgfd-test--with-tree root '(("a.txt" . "alpha\nbeta\n"))
       (let ((session (helm-rgfd-test--session root)))
         (helm-rgfd--set-pattern session "alpha")
         (helm-rgfd-test--wait session)
-        (let ((b1 (helm-rgfd--search-buffer (helm-rgfd--search-of session 'rg))))
-          (should (buffer-live-p b1))
+        (let* ((s1 (helm-rgfd--search-of session 'rg))
+               (f1 (helm-rgfd--search-file s1))
+               (b1 (helm-rgfd--search-buffer s1)))
+          (should (or (and f1 (file-exists-p f1)) (buffer-live-p b1)))
           (helm-rgfd--set-pattern session "beta")
-          (should-not (buffer-live-p b1))
+          (when f1 (should-not (file-exists-p f1)))
+          (when b1 (should-not (buffer-live-p b1)))
           (helm-rgfd-test--wait session)
-          (let ((b2 (helm-rgfd--search-buffer (helm-rgfd--search-of session 'rg))))
-            (should (buffer-live-p b2))
+          (let* ((s2 (helm-rgfd--search-of session 'rg))
+                 (f2 (helm-rgfd--search-file s2))
+                 (b2 (helm-rgfd--search-buffer s2)))
+            (should (or (and f2 (file-exists-p f2)) (buffer-live-p b2)))
             (helm-rgfd--session-stop session)
-            (should-not (buffer-live-p b2))))))
+            (when f2 (should-not (file-exists-p f2)))
+            (when b2 (should-not (buffer-live-p b2)))))))
     (should (equal (helm-rgfd-test--our-buffers) before))))
+
+(ert-deftest helm-rgfd-test-file-stride-index-and-chunk-boundary ()
+  "File-backed stride indexing handles multi-stride files and split chunks."
+  (dolist (spec '((rg . "\n") (fd . "\0")))
+    (let* ((tool (car spec))
+           (sep (cdr spec))
+           (tmp (make-temp-file "helm-rgfd-test-stride-"))
+           (n 2500)
+           (helm-rgfd--scan-chunk 4096) ; force many chunk splits mid-record
+           (search (helm-rgfd--search-create :tool tool :pattern "x"
+                                             :file tmp
+                                             :index (helm-rgfd--make-index)
+                                             :index-len 1)))
+      (unwind-protect
+          (progn
+            (with-temp-buffer
+              (set-buffer-multibyte nil)
+              (dotimes (i n)
+                (insert (if (eq tool 'rg)
+                            (format "./f%04d.c\0%d:1:x%d\n" i (1+ i) i)
+                          (format "./f%04d_x.c\0" i))))
+              (let ((coding-system-for-write 'binary))
+                (write-region (point-min) (point-max) tmp nil 'silent)))
+            (while (< (helm-rgfd--search-file-pos search)
+                      (helm-rgfd--file-size tmp))
+              (helm-rgfd--poll-file search))
+            (should (= (helm-rgfd--search-count search) n))
+            (should (= (helm-rgfd--search-index-len search)
+                       (1+ (/ n helm-rgfd--index-stride))))
+            (dolist (idx '(0 1 1023 1024 1025 2047 2048 2497 2499))
+              (let* ((cands (helm-rgfd--extract-records search idx 3 "/r/"))
+                     (first-real (cdr (car cands))))
+                (should (= (length cands) (min 3 (- n idx))))
+                (if (eq tool 'rg)
+                    (should (equal first-real
+                                   (list (format "/r/f%04d.c" idx) (1+ idx) 1)))
+                  (should (equal first-real
+                                 (format "/r/f%04d_x.c" idx)))))))
+        (helm-rgfd--stop-search search nil t)
+        (should-not (file-exists-p tmp))))))
 
 (ert-deftest helm-rgfd-test-sort-fallback-shows-unsorted ()
   "When external sort is unavailable, complete results show `unsorted'."

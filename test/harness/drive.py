@@ -106,7 +106,7 @@ class Session:
                     "XDG_STATE_HOME", "WAYLAND_DISPLAY", "EMACSLOADPATH",
                     "EMACSNATIVELOADPATH"):
             env.pop(var, None)
-        env.update(HOME=self.home, DISPLAY=self.display,
+        env.update(HOME=self.home, DISPLAY=self.display, TMPDIR=self.tmp,
                    XDG_CONFIG_HOME=os.path.join(self.home, ".config"),
                    XDG_CACHE_HOME=os.path.join(self.home, ".cache"),
                    XDG_DATA_HOME=os.path.join(self.home, ".local/share"),
