@@ -115,19 +115,17 @@ that change rg's output format there may confuse helm-rgfd; add
 
 ## How it works
 
-Helm's async sources are not designed to be combined: with two of them
-Emacs froze for ~370 ms per search in our measurements, and the section order
-depended on which process printed first. helm-rgfd therefore runs rg and fd
-itself, parses their output into capped lists, and shows them through two
-ordinary helm sources that it refreshes while results arrive. The full
-investigation, with measurements, is in [docs/DESIGN.md](docs/DESIGN.md).
+helm-rgfd runs rg and fd itself, parses their output into capped lists, and
+shows them through ordinary helm sources that it refreshes while results
+arrive (helm's asynchronous sources are not designed to be combined in one
+session). The design notes are in [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Development
 
 ```sh
 make test EMACS=/path/to/emacs HELM_LOAD_PATH=/path/to/helm:/path/to/helm-core:/path/to/async:/path/to/wfnames
 make test-interactive ...   # real helm sessions on a private Xvfb display (needs Xvfb, xdotool)
-make bench ...              # responsiveness on a generated 220k-file tree
+make bench ...              # responsiveness measurements on a generated tree
 ```
 
 All targets run `emacs -Q` with a temporary `HOME`.

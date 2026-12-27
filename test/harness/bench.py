@@ -5,7 +5,7 @@
            [--json out.json] [--md out.md]
 
 Variants are helm-rgfd configurations, alternative backends (investigation
-prototypes) and baselines (helm-do-grep-ag, consult-omni, consult-ripgrep).
+prototypes) and other commands (see RGFD_EXTRA_VARIANTS).
 In every scenario the variants run interleaved (A B C A B C ...) so drift
 affects all of them equally.  Reported per variant: medians over runs of
 timer lateness p50/p95/max, input lag p95/max, time to first results per
@@ -26,7 +26,6 @@ import drive  # noqa: E402
 import measure  # noqa: E402
 
 INV = os.path.join(REPO, "test", "investigation")
-BASE = os.path.join(HERE, "baselines")
 RGFD = ["(require 'helm-rgfd)"]
 GC_ADVICE = ("(dolist (f '(helm-rgfd--refresh helm-rgfd--filter))"
              " (advice-add f :around (lambda (fn &rest args)"
@@ -63,16 +62,18 @@ VARIANTS = {
         INV, "backend-module", "rgfd-module-backend")], ev=RGFD),
     "helper": v("helm-rgfd", load=[os.path.join(
         INV, "backend-helper", "rgfd-helper-backend")], ev=RGFD),
-    # Baselines.
-    "helm-do-grep-ag": v("helm-do-grep-ag", ev=[
-        "(progn (require 'helm-files) (require 'helm-grep))"]),
+    # The rejected design: two helm async sources.
     "two-async-proto": v("proto-two-async", load=[os.path.join(
         INV, "proto-two-async")]),
-    "consult-omni": v("consult-omni-project", load=[os.path.join(
-        BASE, "consult-omni-user")]),
-    "consult-ripgrep": v("baseline-consult-ripgrep", load=[os.path.join(
-        BASE, "consult-ripgrep")]),
 }
+
+# More variants (e.g. other packages) can be defined in a Python file named
+# by RGFD_EXTRA_VARIANTS that sets EXTRA = {name: dict(command=, load=, eval=)}.
+if os.environ.get("RGFD_EXTRA_VARIANTS"):
+    _extra = {}
+    with open(os.environ["RGFD_EXTRA_VARIANTS"]) as _f:
+        exec(_f.read(), {"v": v}, _extra)
+    VARIANTS.update(_extra.get("EXTRA", {}))
 
 MIN1 = "(setq helm-rgfd-min-input-length 1)"
 
@@ -169,7 +170,7 @@ def main():
     ap.add_argument("--cold-root", help="on-disk tree for the cold scenario")
     ap.add_argument("--runs", type=int, default=5)
     ap.add_argument("--settle", type=float, default=3.0)
-    ap.add_argument("--variants", default="rgfd,helm-do-grep-ag")
+    ap.add_argument("--variants", default="rgfd,two-async-proto")
     ap.add_argument("--scenarios", default="typical")
     ap.add_argument("--json")
     ap.add_argument("--md")

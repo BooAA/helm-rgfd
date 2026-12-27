@@ -28,7 +28,8 @@ FORM = r"""
         (with-current-buffer helm-buffer
           (when (eq (car cfg) 'font-lock) (font-lock-mode -1)))
         (dotimes (_ 15)
-          (let* ((lists (cl-loop for src in helm-sources
+          (let* ((lists (cl-loop for src in (buffer-local-value
+                                            'helm-sources (get-buffer helm-buffer))
                                  collect (seq-take (helm-rgfd--search-visible
                                                     (helm-rgfd--search-of
                                                      (car (last probe--session-ref))
@@ -42,7 +43,9 @@ FORM = r"""
           (when (eq (car cfg) 'font-lock) (font-lock-mode 1)))
         (setq times (sort times #'<))
         (push (list (format "%s=%s" (car cfg) (cdr cfg)) n
-                    (nth (/ (length times) 2) times) (car (last times)))
+                    (nth (/ (length times) 2) times) (car (last times))
+                    (with-current-buffer helm-buffer
+                      (count-lines (point-min) (point-max))))
               res))))
   (json-encode (vconcat (mapcar #'vconcat (nreverse res)))))
 """
@@ -68,9 +71,10 @@ def main():
         time.sleep(3)
         out = s.rpc(FORM, timeout=300)
     rows = json.loads(out)
-    print("%-16s %5s %10s %8s" % ("config", "N/src", "median ms", "max ms"))
-    for cfg, n, med, mx in rows:
-        print("%-16s %5d %10.1f %8.1f" % (cfg, n, med, mx))
+    print("%-16s %5s %10s %8s %6s" % ("config", "N/src", "median ms", "max ms",
+                                       "lines"))
+    for cfg, n, med, mx, lines in rows:
+        print("%-16s %5d %10.1f %8.1f %6d" % (cfg, n, med, mx, lines))
     if args.json:
         with open(args.json, "w") as f:
             json.dump(rows, f, indent=1)

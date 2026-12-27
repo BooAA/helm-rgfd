@@ -260,12 +260,36 @@ our parsing 27 %, redisplay 12 %. Hence GC headroom and the display cap.
 
 ### 3.3 Render cost versus candidates
 
-(`test/harness/render_cost.py`, median of 15 `helm-update` calls in a real
-session, GC excluded.) *Filled in from the final batch.*
+`test/harness/render_cost.py`: one `helm-update` of the two sources in a
+real session, median of 15, GC excluded, mouse support off.
 
-### 3.4 Final comparison
+| candidates per source | 25 | 50 | 100 | 200 | 300 |
+|---|---|---|---|---|---|
+| render ms | 0.7 | 1.1 | 1.8 | 3.5 | 5.2 |
 
-*Filled in from the final batch.*
+With the 100-candidate display cap a full re-render costs about 2 ms; GC
+pauses (10–15 ms in `emacs -Q`, at most a few per search with the GC
+headroom) are the largest remaining interruptions.
+
+### 3.4 Current version
+
+Same harness, medians of 3 runs:
+
+| scenario | timer lateness max ms | input lag p95 / max ms | first results ms (Content / Files) | GC n / longest ms | Emacs CPU s |
+|---|---|---|---|---|---|
+| flood `e` (C-n presses during it) | 15.2 | 9.8 / 10.3 | 125 / 165 | 3 / 12.5 | 0.31 |
+| flood `re` | 12.7 | 10.9 / 11.4 | 128 / 166 | 3 / 14.1 | 0.32 |
+| `render` | 14.3 | 4.2 / 4.2 | 127 / 163 | 2 / 13.8 | 0.13 |
+| 10 keys/s for 5 s | 10.0 | 7.7 / 8.6 | – | 1 / 10.7 | 0.26 |
+| sparse `uniqtok_1999` | 10.6 | 4.1 / 4.5 | 600 / – | 1 / 12.1 | 0.11 |
+| extend a finished search (narrowed) | 11.1 | 3.5 / 3.6 | 112 / – | 2 / 12.8 | 0.20 |
+| only inside 1 MB one-line files | 6.8 | 3.6 / 3.7 | 597 / – | 1 / 11.6 | 0.13 |
+| file names only | 13.5 | 3.5 / 3.5 | – / 120 | 1 / 10.0 | 0.11 |
+| 40-level deep paths | 11.0 | 3.3 / 3.3 | – / 170 | 1 / 10.2 | 0.12 |
+
+"First results" counts from the last key and includes the 100 ms input
+debounce. Input lag includes about 3 ms of X event delivery. No run left a
+child process behind; no key was lost.
 
 ## 4. Reproducing
 
@@ -277,6 +301,5 @@ make bench TREE=/tmp/helm-rgfd-tree
 python3 test/harness/render_cost.py --root /tmp/helm-rgfd-tree
 ```
 
-Baselines (`test/harness/baselines/`) need consult, consult-omni and vertico
-on `RGFD_LOADPATH`; the B and C prototypes are built with the Makefiles in
+The B and C prototypes are built with the Makefiles in
 `test/investigation/backend-*`.
