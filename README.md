@@ -29,7 +29,7 @@ Files (fd)  [42]
 
 ## Requirements
 
-- Emacs 28.1 or later, helm 3.9 or later.
+- Emacs 28.1 or later, helm 3.9 or later, and POSIX `sh` in `exec-path`.
 - `rg` and `fd` in `exec-path`. Debian and Ubuntu install fd as `fdfind`;
   both names are detected (`fdfind` first, because `fd` can be an unrelated
   program there). If only one of the tools is installed, helm-rgfd works with

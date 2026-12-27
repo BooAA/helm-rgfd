@@ -124,16 +124,14 @@ git work tree (an empty .git directory) so ignore files apply."
   (should-not (helm-rgfd--parse-fd "" "/r/" "x")))
 
 (ert-deftest helm-rgfd-test-highlight-literal ()
-  (let ((s (helm-rgfd--highlight-literal "abcABC" "abc")))
-    (should (get-text-property 0 'face s))
-    (should (get-text-property 3 'face s)))
+  ;; Case-insensitive when all lower case.
+  (should (equal (helm-rgfd--term-spans "abcABC" '("abc"))
+                 '((0 . 3) (3 . 6))))
   ;; Smart case: an upper case letter makes it case sensitive.
-  (let ((s (helm-rgfd--highlight-literal "abcABC" "ABC")))
-    (should-not (get-text-property 0 'face s))
-    (should (get-text-property 3 'face s)))
+  (should (equal (helm-rgfd--term-spans "abcABC" '("ABC"))
+                 '((3 . 6))))
   ;; Regexps are not translated.
-  (should-not (get-text-property
-               0 'face (helm-rgfd--highlight-literal "aaa" "a+"))))
+  (should-not (helm-rgfd--term-spans "aaa" '("a+"))))
 
 ;;;; Root, programs and arguments
 
@@ -593,53 +591,6 @@ git work tree (an empty .git directory) so ignore files apply."
             (should (< (length (car (car rg))) 400)))
         (helm-rgfd--session-stop session)))))
 
-(defun helm-rgfd-test--feed (tool records pattern seed)
-  "Feed RECORDS of TOOL to the filter in random chunks; check snapshots.
-Return all final parsed candidates."
-  (let* ((session (helm-rgfd--session-create :root "/r/" :tools (list tool)))
-         (buf (helm-rgfd--make-buffer tool))
-         (search (helm-rgfd--search-create :tool tool :pattern pattern :buffer buf))
-         (proc (make-pipe-process :name "helm-rgfd-test-dummy" :noquery t
-                                  :buffer nil :sentinel #'ignore))
-         (data (encode-coding-string (apply #'concat records) 'utf-8-unix))
-         (state (cl-make-random-state seed))
-         (pos 0) (prev nil))
-    (unwind-protect
-        (progn
-          (setf (helm-rgfd--search-process search) proc
-                (helm-rgfd--session-searches session) (list (cons tool search)))
-          (while (< pos (length data))
-            (let ((end (min (length data) (+ pos 1 (cl-random 300 state)))))
-              (helm-rgfd--filter session search proc (substring data pos end))
-              (setq pos end)
-              (let ((now (helm-rgfd--search-all search "/r/")))
-                ;; Append only: what was shown stays, in the same order.
-                (should (equal prev (cl-subseq now 0 (length prev))))
-                (setq prev now))))
-          prev)
-      (helm-rgfd--session-stop session)
-      (delete-process proc))))
-
-(ert-deftest helm-rgfd-test-chunked-output ()
-  "Records split at any byte arrive exactly once, in order."
-  (dolist (seed '(1 2 3 4 5))
-    (let* ((n 500)
-           (rg (cl-loop for i below n collect
-                        (format "\e[0m./d/f%d.txt\e[0m\0\e[0m%d\e[0m:\e[0m3\e[0m:\e[0mab\e[0m\e[1mstream\e[0m \u00e9 %d\n"
-                                i (1+ i) i)))
-           (fd (cl-loop for i below n collect (format "./d/stream_%d.txt\0" i)))
-           (rg-final (helm-rgfd-test--feed 'rg rg "stream" seed))
-           (fd-final (helm-rgfd-test--feed 'fd fd "stream" seed)))
-      (should (equal (mapcar #'cdr rg-final)
-                     (cl-loop for i below n collect
-                              (list (format "/r/d/f%d.txt" i) (1+ i) 3))))
-      (should (equal (mapcar #'substring-no-properties (mapcar #'car rg-final))
-                     (cl-loop for i below n collect
-                              (format "d/f%d.txt:%d:abstream \u00e9 %d" i (1+ i) i))))
-      (should (equal (mapcar #'cdr fd-final)
-                     (cl-loop for i below n collect
-                              (format "/r/d/stream_%d.txt" i)))))))
-
 ;;;; Narrowing
 
 (ert-deftest helm-rgfd-test-literal-p ()
@@ -823,57 +774,24 @@ Return all final parsed candidates."
                                           (and (= (nth 1 a) (nth 1 b))
                                                (< (nth 2 a) (nth 2 b)))))))))))))
 
-;;;; v0.4 buffer, paging, sort fallback, hygiene and encoding tests
-
-(ert-deftest helm-rgfd-test-goto-record-both-separators ()
-  "Random and sequential access work for both newline and NUL separators."
-  (dolist (spec '((rg . "\n") (fd . "\0")))
-    (let* ((tool (car spec))
-           (sep (cdr spec))
-           (buf (helm-rgfd--make-buffer tool))
-           (n 200)
-           (search (helm-rgfd--search-create :tool tool :pattern "x"
-                                             :buffer buf :count n)))
-      (unwind-protect
-          (progn
-            (with-current-buffer buf
-              (dotimes (i n)
-                (insert (if (eq tool 'rg)
-                            (format "./f%03d.c\0%d:1:x%d\n" i (1+ i) i)
-                          (format "./f%03d_x.c\0" i)))))
-            (dolist (idx '(0 1 50 199 198 100 101 99 2 0 150 75 195))
-              (let ((cands (helm-rgfd--extract-records search idx 3 "/r/")))
-                (should (= (length cands) (min 3 (- n idx))))
-                (let ((first-real (cdr (car cands))))
-                  (if (eq tool 'rg)
-                      (should (equal first-real
-                                     (list (format "/r/f%03d.c" idx) (1+ idx) 1)))
-                    (should (equal first-real
-                                   (format "/r/f%03d_x.c" idx))))))))
-        (when (buffer-live-p buf) (kill-buffer buf))))))
+;;;; File-backed indexing, paging, sort fallback, hygiene and encoding tests
 
 (ert-deftest helm-rgfd-test-buffers-killed-on-replace-and-stop ()
-  "Search data (temp files and hidden buffers) are freed on replace and stop."
+  "Search temp files are freed on replace and stop, with no leaked buffers."
   (let ((before (helm-rgfd-test--our-buffers)))
     (helm-rgfd-test--with-tree root '(("a.txt" . "alpha\nbeta\n"))
       (let ((session (helm-rgfd-test--session root)))
         (helm-rgfd--set-pattern session "alpha")
         (helm-rgfd-test--wait session)
-        (let* ((s1 (helm-rgfd--search-of session 'rg))
-               (f1 (helm-rgfd--search-file s1))
-               (b1 (helm-rgfd--search-buffer s1)))
-          (should (or (and f1 (file-exists-p f1)) (buffer-live-p b1)))
+        (let ((f1 (helm-rgfd--search-file (helm-rgfd--search-of session 'rg))))
+          (should (and f1 (file-exists-p f1)))
           (helm-rgfd--set-pattern session "beta")
-          (when f1 (should-not (file-exists-p f1)))
-          (when b1 (should-not (buffer-live-p b1)))
+          (should-not (file-exists-p f1))
           (helm-rgfd-test--wait session)
-          (let* ((s2 (helm-rgfd--search-of session 'rg))
-                 (f2 (helm-rgfd--search-file s2))
-                 (b2 (helm-rgfd--search-buffer s2)))
-            (should (or (and f2 (file-exists-p f2)) (buffer-live-p b2)))
+          (let ((f2 (helm-rgfd--search-file (helm-rgfd--search-of session 'rg))))
+            (should (and f2 (file-exists-p f2)))
             (helm-rgfd--session-stop session)
-            (when f2 (should-not (file-exists-p f2)))
-            (when b2 (should-not (buffer-live-p b2)))))))
+            (should-not (file-exists-p f2))))))
     (should (equal (helm-rgfd-test--our-buffers) before))))
 
 (ert-deftest helm-rgfd-test-file-stride-index-and-chunk-boundary ()
@@ -995,60 +913,23 @@ Return all final parsed candidates."
             (should (= (helm-rgfd--search-count fd) 300)))
         (helm-rgfd--session-stop session)))))
 
-(ert-deftest helm-rgfd-test-goto-record-uncounted-trailing ()
-  "Uncounted trailing records (from :filter nil) never shift goto-record."
-  (dolist (spec '((rg . "\n") (fd . "\0")))
-    (let* ((tool (car spec))
-           (buf (helm-rgfd--make-buffer tool))
-           (counted 200)
-           (uncounted 300)
-           (search (helm-rgfd--search-create :tool tool :pattern "x"
-                                             :buffer buf :count 0)))
-      (unwind-protect
-          (progn
-            ;; Insert 200 records and count them via poll-buffer.
-            (with-current-buffer buf
-              (dotimes (i counted)
-                (insert (if (eq tool 'rg)
-                            (format "./f%03d.c\0%d:1:x%d\n" i (1+ i) i)
-                          (format "./f%03d_x.c\0" i)))))
-            (helm-rgfd--poll-buffer search)
-            (should (= (helm-rgfd--search-count search) counted))
-            ;; Append 300 uncounted records + partial bytes without polling.
-            (with-current-buffer buf
-              (goto-char (point-max))
-              (dotimes (j uncounted)
-                (let ((i (+ counted j)))
-                  (insert (if (eq tool 'rg)
-                              (format "./f%03d.c\0%d:1:x%d\n" i (1+ i) i)
-                            (format "./f%03d_x.c\0" i)))))
-              (insert "./partial_unterminated"))
-            ;; Jumping near end of counted range must land on counted records,
-            ;; never shifted into the 300 uncounted trailing records.
-            (dolist (idx '(150 195 199 0 180))
-              (let* ((cands (helm-rgfd--extract-records search idx 3 "/r/"))
-                     (first-real (cdr (car cands))))
-                (should (= (length cands) (min 3 (- counted idx))))
-                (if (eq tool 'rg)
-                    (should (equal first-real
-                                   (list (format "/r/f%03d.c" idx) (1+ idx) 1)))
-                  (should (equal first-real
-                                 (format "/r/f%03d_x.c" idx)))))))
-        (when (buffer-live-p buf) (kill-buffer buf))))))
-
 (ert-deftest helm-rgfd-test-start-sort-schedules-refresh ()
   "Entering `sorting' state marks session dirty and schedules a refresh."
   (helm-rgfd-test--with-tree root '(("b.txt" . "tok\n") ("a.txt" . "tok\n"))
     (let* ((session (helm-rgfd-test--session root))
-           (buf (helm-rgfd--make-buffer 'rg))
+           (tmp (make-temp-file "helm-rgfd-out-"))
            (search (helm-rgfd--search-create :tool 'rg :pattern "tok"
-                                             :buffer buf :count 2)))
+                                             :file tmp
+                                             :index (helm-rgfd--make-index)
+                                             :index-len 1)))
       (unwind-protect
           (progn
-            (with-current-buffer buf
+            (with-temp-buffer
+              (set-buffer-multibyte nil)
               (insert "./b.txt\01:1:tok\n./a.txt\01:1:tok\n")
-              (setf (helm-rgfd--search-counted-pos search) (point-max)
-                    (helm-rgfd--search-counted-end search) (point-max)))
+              (let ((coding-system-for-write 'binary))
+                (write-region (point-min) (point-max) tmp nil 'silent)))
+            (helm-rgfd--poll-file search)
             (setf (helm-rgfd--session-searches session) (list (cons 'rg search))
                   (helm-rgfd--session-dirty session) nil)
             (helm-rgfd--start-sort session search)
@@ -1059,6 +940,27 @@ Return all final parsed candidates."
             (should (eq (helm-rgfd--search-status search) 'done))
             (should (helm-rgfd--search-sorted search)))
         (helm-rgfd--session-stop session)))))
+
+(ert-deftest helm-rgfd-test-preview-opened-among-marked-not-killed ()
+  "A previewed buffer that is also opened among marked files stays live."
+  (helm-rgfd-test--with-tree root '(("a.txt" . "a\n") ("b.txt" . "b\n"))
+    (let* ((session (helm-rgfd-test--session root))
+           (a (expand-file-name "a.txt" root))
+           (b (expand-file-name "b.txt" root))
+           (helm-rgfd--opened-buffers nil))
+      (unwind-protect
+          (progn
+            (save-window-excursion
+              (helm-rgfd--fd-persistent session a)
+              (cl-letf (((symbol-function 'helm-marked-candidates)
+                         (lambda () (list a b))))
+                (helm-rgfd-fd-action a)))
+            (helm-rgfd--kill-previews session)
+            ;; `a' was previewed AND opened among marked files -> must survive.
+            (should (buffer-live-p (get-file-buffer a)))
+            (should (buffer-live-p (get-file-buffer b))))
+        (when-let* ((ba (get-file-buffer a))) (kill-buffer ba))
+        (when-let* ((bb (get-file-buffer b))) (kill-buffer bb))))))
 
 (ert-deftest helm-rgfd-test-sort-stderr-and-truncation ()
   "Sort stderr never pollutes results; truncated sort keeps unsorted buffer."

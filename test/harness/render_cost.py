@@ -28,13 +28,13 @@ FORM = r"""
         (with-current-buffer helm-buffer
           (when (eq (car cfg) 'font-lock) (font-lock-mode -1)))
         (dotimes (_ 15)
-          (let* ((lists (cl-loop for src in (buffer-local-value
-                                            'helm-sources (get-buffer helm-buffer))
-                                 collect (seq-take (helm-rgfd--search-visible
-                                                    (helm-rgfd--search-of
-                                                     (car (last probe--session-ref))
-                                                     (assoc-default 'helm-rgfd-tool src)))
-                                                   n))))
+          (let* ((sess (car (last probe--session-ref)))
+                 (lists (cl-loop for src in (buffer-local-value
+                                             'helm-sources (get-buffer helm-buffer))
+                                 collect (helm-rgfd--extract-records
+                                          (helm-rgfd--search-of
+                                           sess (assoc-default 'helm-rgfd-tool src))
+                                          0 n (helm-rgfd--session-root sess)))))
             (garbage-collect)
             (let ((t0 (float-time)) (gc0 gc-elapsed))
               (helm-update nil nil lists)
@@ -61,9 +61,7 @@ def main():
     ap.add_argument("--pattern", default="ren")
     ap.add_argument("--json")
     args = ap.parse_args()
-    evals = ["(require 'helm-rgfd)", CAPTURE,
-             "(setq helm-rgfd-rg-limit 300 helm-rgfd-fd-limit 300"
-             " helm-rgfd-display-limit nil)"]
+    evals = ["(require 'helm-rgfd)", CAPTURE]
     with drive.Session(args.root, "helm-rgfd", evals=evals) as s:
         s.launch()
         time.sleep(1)

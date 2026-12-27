@@ -107,8 +107,7 @@ The CPU profile of the GUI session agrees: 63% of the time inside
   batch and do not fix ordering.
 - **(b) One process driver, plain sync sources for display.** **Chosen.**
   helm-rgfd runs rg and fd itself, collects their raw output into a temporary
-  file per search under `temporary-file-directory` (with a hidden unibyte
-  buffer fallback when POSIX `sh` is unavailable), indexes records in 512 KiB
+  file per search under `temporary-file-directory`, indexes records in 512 KiB
   yielding chunks with a 1024-record byte-offset stride index, sorts finished
   results asynchronously with external `sort -o`, and feeds only the active
   page of parsed candidates to ordinary sync helm sources (`:match-dynamic t`,
@@ -131,9 +130,8 @@ The CPU profile of the GUI session agrees: 63% of the time inside
 
 - A *tool* (`helm-rgfd--tool`) describes one external search program: how
   to find it, its arguments, its record separator, a parser from one output
-  record to a helm candidate, a narrowing function, its candidate limit, its
-  actions and persistent action. rg and fd are the two tools; each becomes
-  one helm source. `helm-rgfd-tools` chooses which are shown and in which
+  record to a helm candidate, a narrowing function, its actions and persistent
+  action. rg and fd are the two tools; each becomes one helm source. `helm-rgfd-tools` chooses which are shown and in which
   order. Another async source only needs another tool entry; the driver,
   refresh and narrowing code are tool-agnostic.
 - `helm-rgfd` computes the root (`project-current` → `project-root`, else
@@ -165,8 +163,7 @@ The CPU profile of the GUI session agrees: 63% of the time inside
   results back for up to 100 ms to sort them, which delayed the Files source
   by ~80 ms (section 3.1).
 - **Collection without per-line Lisp cost or redisplay storms.** Each search
-  writes raw tool output to a temporary file under `temporary-file-directory`
-  (falling back to a hidden unibyte buffer when POSIX `sh` is unavailable),
+  writes raw tool output to a temporary file under `temporary-file-directory`,
   avoiding Emacs's per-chunk `redisplay_preserve_echo_area` overhead on piped
   output (section 3.6). A monitor timer (5 ms until the first match arrives,
   then 50 ms) scans newly written bytes in 512 KiB chunks (~0.85 ms per tick
@@ -190,11 +187,11 @@ The CPU profile of the GUI session agrees: 63% of the time inside
   atomically while preserving the selected candidate. If GNU `sort` is absent
   or fails, the complete unsorted results remain usable with an explicit
   `unsorted` header state.
-- **Hygiene & cleanup.** Replaced search files (and fallback buffers) are
-  freed immediately once narrowing and previous-page snapshots complete.
-  Pipelines are terminated by process group (`signal-process` on `(- pid)`)
-  so stopping a search kills every stage atomically. The sources' `cleanup` functions and
-  an `unwind-protect` around the helm call stop all processes, cancel all
+- **Hygiene & cleanup.** Replaced search files are freed immediately once
+  narrowing and previous-page snapshots complete. Pipelines are terminated by
+  process group (`signal-process` on `(- pid)`) so stopping a search kills
+  every stage atomically. The sources' `cleanup` functions and an
+  `unwind-protect` around the helm call stop all processes, cancel all
   timers, and delete all temporary files however the session ends.
 
 ### 2.3 Display and paging
@@ -205,11 +202,11 @@ The CPU profile of the GUI session agrees: 63% of the time inside
 - **Sliding-window paging.** Helm renders every candidate a source returns
   (~9 µs per candidate line, section 3.3). Each source therefore returns only
   one page (`max(2 × window-height, 100)` candidates by default, or
-  `helm-rgfd-page-size`), parsed lazily from its unibyte buffer (decoding
-  UTF-8 with raw bytes preserved) with `:candidate-number-limit nil`. Each
-  search caches its last `(record-index . buffer-pos)` cursor and picks the
-  nearest of `point-min`, `point-max`, or the cached cursor, making
-  sequential paging and `M->`/`M-<` O(page-size) (~0.05 ms even at 1M lines).
+  `helm-rgfd-page-size`), parsed lazily from its output file (decoding UTF-8
+  with raw bytes preserved) with `:candidate-number-limit nil`. Each search
+  maintains a 1024-record byte-offset stride index so random access,
+  sequential paging, and `M->`/`M-<` read only the active slice in
+  O(page-size) (< 1 ms even at 2M lines).
 - **Auto-paging & jumps.** A buffer-local `post-command-hook` in the helm
   minibuffer slides the window by `page-size / 2` whenever selection enters a
   hysteresis margin (`min(20, page-size / 5)`) near the top or bottom of a
@@ -243,16 +240,22 @@ typing, and each term uses independent smart-case.
   single-term floods.
 - **Content (`rg`) multi-term:** uses a single `rg --pcre2` process with
   `^`-anchored non-greedy lookaheads (`^(?=.*?(?i:t1))(?=.*?(?-i:T2))(?!.*?(?i:n1))`,
-  positive terms ordered longest-first; in `ordered` mode,
-  `^(?=.*?(?i:t1).*?(?-i:T2))`). Anchoring with `^` is essential: unanchored
-  PCRE2 lookaheads exhibit $O(L^2)$ backtracking on 1 MB minified lines
-  (>2 min), whereas `^` + `.*?` finishes in 13–26 ms and runs 2.3×–3.4× faster
-  than piped `rg | rg` (389 ms vs 910 ms on `render alpha`, 341 ms vs 1147 ms
-  on skewed `u uniqtok_1999`), while avoiding ANSI-code corruption, path
-  leakage, and `--max-columns` truncation drops. Unbalanced parentheses/brackets
-  are rejected per term before joining to prevent cross-term paren injection.
-  Positive-term highlighting and first-match byte column are computed lazily on
-  the visible ~100-line page only (< 0.2 ms).
+  positive terms ordered longest-first; `--no-pcre2-unicode` when all terms
+  are ASCII so non-UTF-8 bytes never drop matches), or linear-time Rust regex
+  directly for `ordered` without negations (`(?i:t1).*?(?-i:T2)`). Anchoring
+  with `^` is essential: unanchored PCRE2 lookaheads exhibit $O(L^2)$
+  backtracking on 1 MB minified lines (>2 min), whereas `^` + `.*?` finishes
+  in 13–26 ms and runs 2.3×–3.4× faster than piped `rg | rg` (389 ms vs
+  910 ms on `render alpha`, 341 ms vs 1147 ms on skewed `u uniqtok_1999`),
+  while avoiding ANSI-code corruption, path leakage, and `--max-columns`
+  truncation drops. If `rg --pcre2` hits PCRE2's hardcoded 10M match limit on
+  a >10 MB single-line minified file (or if `rg` lacks PCRE2), `helm-rgfd`
+  automatically retries once with a linear-time Rust `rg` pipeline (anchored
+  with `(?-u:^[^\x00]*\x00[0-9]+:[0-9]+:.*)`, applying `--max-columns` only
+  on the final stage). Unbalanced parentheses/brackets are rejected per term
+  before joining to prevent cross-term paren injection. Positive-term
+  highlighting and first-match byte column are computed lazily on the visible
+  ~100-line page only (< 0.2 ms).
 - **Files (`fd`) relative full-path & multi-term:** `fd --full-path` matches
   against the absolute path (including parent directories above the project
   root). To match strictly against the **relative** path (without `./` or
@@ -465,6 +468,3 @@ make test-interactive         # real helm sessions (needs Xvfb, xdotool)
 make bench TREE=/tmp/helm-rgfd-tree
 python3 test/harness/render_cost.py --root /tmp/helm-rgfd-tree
 ```
-
-The B and C prototypes are built with the Makefiles in
-`test/investigation/backend-*`.

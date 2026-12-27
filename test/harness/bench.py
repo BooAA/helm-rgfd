@@ -27,11 +27,6 @@ import measure  # noqa: E402
 
 INV = os.path.join(REPO, "test", "investigation")
 RGFD = ["(require 'helm-rgfd)"]
-GC_ADVICE = ("(dolist (f '(helm-rgfd--refresh helm-rgfd--filter))"
-             " (advice-add f :around (lambda (fn &rest args)"
-             " (let ((gc-cons-threshold (max gc-cons-threshold (* 64 1024 1024)))"
-             " (gc-cons-percentage (max gc-cons-percentage 0.2)))"
-             " (apply fn args)))))")
 
 
 def v(command, load=(), ev=()):
@@ -41,27 +36,13 @@ def v(command, load=(), ev=()):
 VARIANTS = {
     # helm-rgfd as shipped.
     "rgfd": v("helm-rgfd", ev=RGFD),
-    # Tuning experiments on top of it (D).
-    "rgfd+linebuf": v("helm-rgfd", ev=RGFD + [
-        "(setq helm-rgfd-rg-extra-args '(\"--line-buffered\"))"]),
-    "rgfd+fdbuf0": v("helm-rgfd", ev=RGFD + [
-        "(setq helm-rgfd-fd-extra-args '(\"--max-buffer-time=0\"))"]),
-    "rgfd+noadapt": v("helm-rgfd", ev=RGFD + [
-        "(setq process-adaptive-read-buffering nil)"]),
+    # Configuration ablations.
     "rgfd+readmax": v("helm-rgfd", ev=RGFD + [
         "(setq read-process-output-max (* 1024 1024))"]),
-    "rgfd+gc": v("helm-rgfd", ev=RGFD + [GC_ADVICE]),
-    "rgfd+nomouse": v("helm-rgfd", ev=RGFD + ["(setq helm-allow-mouse nil)"]),
     "rgfd+first30": v("helm-rgfd", ev=RGFD + [
         "(setq helm-rgfd-first-refresh-delay 0.03)"]),
     "rgfd+mouse": v("helm-rgfd", ev=RGFD + ["(setq helm-rgfd-allow-mouse t)"]),
-    "rgfd+nocap": v("helm-rgfd", ev=RGFD + ["(setq helm-rgfd-display-limit nil)"]),
     "rgfd+nonarrow": v("helm-rgfd", ev=RGFD + ["(setq helm-rgfd-narrow nil)"]),
-    # Alternative backends (investigation prototypes, B and C).
-    "module": v("helm-rgfd", load=[os.path.join(
-        INV, "backend-module", "rgfd-module-backend")], ev=RGFD),
-    "helper": v("helm-rgfd", load=[os.path.join(
-        INV, "backend-helper", "rgfd-helper-backend")], ev=RGFD),
     # The rejected design: two helm async sources.
     "two-async-proto": v("proto-two-async", load=[os.path.join(
         INV, "proto-two-async")]),

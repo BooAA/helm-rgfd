@@ -19,25 +19,21 @@ BATCH = HOME=$(TMPHOME) $(EMACS) -Q --batch -L . $(LOADPATH_ARGS)
 all: test
 
 compile:
-	@mkdir -p $(TMPHOME)
+	@trap 'rm -rf "$(TMPHOME)"' EXIT; mkdir -p "$(TMPHOME)"; \
 	$(BATCH) --eval '(setq byte-compile-error-on-warn t)' \
 	  -f batch-byte-compile helm-rgfd.el
-	@rm -rf $(TMPHOME)
 
 checkdoc:
-	@mkdir -p $(TMPHOME)
+	@trap 'rm -rf "$(TMPHOME)"' EXIT; mkdir -p "$(TMPHOME)"; \
 	$(BATCH) -l test/checkdoc-batch.el helm-rgfd.el
-	@rm -rf $(TMPHOME)
 
 unit: compile
-	@mkdir -p $(TMPHOME)
+	@trap 'rm -rf "$(TMPHOME)"' EXIT; mkdir -p "$(TMPHOME)"; \
 	$(BATCH) -l ert -l test/helm-rgfd-test.el -f ert-run-tests-batch-and-exit
-	@rm -rf $(TMPHOME)
 
 fuzz: compile
-	@mkdir -p $(TMPHOME)
+	@trap 'rm -rf "$(TMPHOME)"' EXIT; mkdir -p "$(TMPHOME)"; \
 	$(BATCH) -l test/fuzz-batch.el --eval '(helm-rgfd-fuzz-run 1000 42)'
-	@rm -rf $(TMPHOME)
 
 test: compile checkdoc unit
 
