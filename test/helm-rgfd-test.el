@@ -354,7 +354,7 @@ git work tree (an empty .git directory) so ignore files apply."
                              "alpha beta gamma\n"))
     (let ((session (helm-rgfd-test--session root))
           (old nil))
-      (dolist (p '("al" "alp" "alph" "alpha" "alpha " "alpha b"))
+      (dolist (p '("alp" "alph" "alpha" "alpha " "alpha b"))
         (helm-rgfd--set-pattern session p)
         (push (helm-rgfd--search-process (helm-rgfd--search-of session 'rg)) old)
         (push (helm-rgfd--search-process (helm-rgfd--search-of session 'fd)) old))
@@ -434,13 +434,13 @@ git work tree (an empty .git directory) so ignore files apply."
       (cl-loop for i below 2000
                collect (cons (format "d%02d/f%04d.txt" (% i 20) i) "zzz\n"))
     (let ((session (helm-rgfd-test--session root)))
-      (helm-rgfd--set-pattern session "zz")
+      (helm-rgfd--set-pattern session "zzz")
       (helm-rgfd--schedule-refresh session)
       (helm-rgfd--session-stop session)
       (should-not (helm-rgfd--session-timer session))
       (should-not (helm-rgfd-test--our-processes))
       ;; Candidates of an ended session never restart processes.
-      (let ((helm-pattern "zzz"))
+      (let ((helm-pattern "zzzz"))
         (helm-rgfd--candidates session 'rg))
       (should-not (helm-rgfd-test--our-processes)))))
 

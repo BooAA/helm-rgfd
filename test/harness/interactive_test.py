@@ -278,7 +278,7 @@ class TestSession(Base):
     def test_quit_leaves_no_process(self):
         self.s.launch()
         time.sleep(0.5)
-        self.s.type("pa", delay=0.03)
+        self.s.type("pai", delay=0.03)
         self.s.key("ctrl+g")
         time.sleep(0.5)
         self.assertEqual(self.s.children(), [])

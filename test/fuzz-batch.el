@@ -302,7 +302,7 @@ Return (STATUS . SORTED-REL-NAMES)."
                    (helm-rgfd--narrow-max-count
                     (helm-rgfd-fuzz--pick '(10 50 500 5000) state))
                    (helm-rgfd-min-input-length
-                    (helm-rgfd-fuzz--pick '(1 2) state))
+                    (helm-rgfd-fuzz--pick '(1 2 3) state))
                    (helm-rgfd-match-style
                     (helm-rgfd-fuzz--pick '(any-order any-order ordered) state))
                    ;; Occasionally set a low safety limit to fuzz overflow handling.

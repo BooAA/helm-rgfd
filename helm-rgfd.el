@@ -130,7 +130,7 @@ Use `\\ ' for a literal space and `\\!' for a literal leading bang."
   :type '(choice (const :tag "Any order (AND)" any-order)
                  (const :tag "Ordered (space = .*)" ordered)))
 
-(defcustom helm-rgfd-min-input-length 2
+(defcustom helm-rgfd-min-input-length 3
   "Minimum pattern length before searching starts."
   :type 'natnum)
 

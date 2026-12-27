@@ -68,7 +68,7 @@ From a local clone:
 ## Usage
 
 `M-x helm-rgfd` and start typing (at least `helm-rgfd-min-input-length`
-characters, 2 by default).
+characters, 3 by default).
 
 ### Patterns and multi-term matching
 
@@ -142,7 +142,7 @@ computed from the previous ones in Emacs without running rg and fd again.
 | `helm-rgfd-page-size` | `nil` | candidates per page (`nil` = `max(2 × height, 100)`) |
 | `helm-rgfd-narrow` | `t` | narrow small finished results instead of searching again |
 | `helm-rgfd-allow-mouse` | `nil` | `helm-allow-mouse` in the session (costs render time) |
-| `helm-rgfd-min-input-length` | `2` | characters before searching |
+| `helm-rgfd-min-input-length` | `3` | characters before searching |
 | `helm-rgfd-input-idle-delay` | `0.1` | idle seconds before a new search |
 | `helm-rgfd-refresh-interval` | `0.15` | seconds between redisplays while streaming |
 | `helm-rgfd-first-refresh-delay` | `0.01` | delay before showing the first results |

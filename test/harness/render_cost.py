@@ -58,7 +58,7 @@ CAPTURE = ("(progn (defvar probe--session-ref nil)"
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", required=True)
-    ap.add_argument("--pattern", default="re")
+    ap.add_argument("--pattern", default="ren")
     ap.add_argument("--json")
     args = ap.parse_args()
     evals = ["(require 'helm-rgfd)", CAPTURE,

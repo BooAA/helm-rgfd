@@ -76,12 +76,13 @@ if os.environ.get("RGFD_EXTRA_VARIANTS"):
     VARIANTS.update(_extra.get("EXTRA", {}))
 
 MIN1 = "(setq helm-rgfd-min-input-length 1)"
+MIN2 = "(setq helm-rgfd-min-input-length 2)"
 
 SCENARIOS = {
     # One letter: a result flood; C-n presses measure input lag during it.
     "flood1": dict(pattern="e", delay=0.08, nav=30, extra=[MIN1]),
     # Two letters, all tools search.
-    "flood2": dict(pattern="re", delay=0.08, nav=30),
+    "flood2": dict(pattern="re", delay=0.08, nav=30, extra=[MIN2]),
     "typical": dict(pattern="render", delay=0.08),
     # A search per keystroke.
     "slowtype": dict(pattern="render", delay=0.20),
