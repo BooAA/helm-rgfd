@@ -4,7 +4,7 @@
 
 ;; Author: BooAA <s930054123yaoyao@gmail.com>
 ;; Maintainer: BooAA <s930054123yaoyao@gmail.com>
-;; Version: 0.5.0
+;; Version: 0.5.1
 ;; Package-Requires: ((emacs "28.1") (helm "3.9"))
 ;; Keywords: matching, files, convenience
 ;; SPDX-License-Identifier: GPL-3.0-or-later

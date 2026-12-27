@@ -440,6 +440,10 @@ Rejected in v0.5 measurements:
 - **Custom `rg`/`fd`/`sort` thread/buffer overrides:** defaults are optimal
   on the 220k tree (`sort` 151.5 ms for 498k lines; `-S 64M` spills to
   273.9 ms).
+- **Lowering `helm-rgfd-input-idle-delay` to `0.05` s:** fires intermediate
+  searches between normal 80–100 ms keystrokes, regressing `rapid10` input
+  lag p95 from 8.3 → 37.9 ms (+357%, p = 0.012) and CPU +314%; `0.1` s is
+  kept.
 
 All complete queries report exact totals matching direct `rg | wc -l` and
 `fd --full-path | wc -l`, and `C-c >` / `M->` jumps directly to the exact
