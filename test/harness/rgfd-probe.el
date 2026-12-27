@@ -77,7 +77,7 @@ Implementations with their own insertion path call this."
     (unless (gethash key probe-first-insert)
       (puthash key (float-time) probe-first-insert))))
 
-(defun probe--rgfd-refresh-advice (session)
+(defun probe--rgfd-refresh-advice (session &rest _)
   "Record when fresh helm-rgfd results are first displayed for SESSION."
   (when (fboundp 'helm-rgfd--session-pattern)
     (let ((pattern (helm-rgfd--session-pattern session)))

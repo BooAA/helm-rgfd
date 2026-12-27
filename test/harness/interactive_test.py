@@ -489,6 +489,20 @@ class TestBigTree(unittest.TestCase):
             time.sleep(0.3)
             snap2 = s.snapshot()
             self.assertIn("21-40]", headers(snap2)[0])
+            # Page back up onto the top margin of a non-zero page: selection
+            # must stay on the exact candidate, not jump back to the page top.
+            # Currently at idx 6 of 21-40 (candidate #27). Move up 2 lines to
+            # idx 4 (still on 21-40), record idx 3, then move up 1 more line
+            # (idx 3 < margin 4) -> slides to 11-30 keeping that exact candidate.
+            s.press("ctrl+p", "\x10", 2, 0.03)
+            time.sleep(0.2)
+            expected_up = section(s.snapshot(), "Content")[3]
+            s.key("ctrl+p")
+            time.sleep(0.3)
+            snap3 = s.snapshot()
+            self.assertIn("11-30]", headers(snap3)[0])
+            sel_line = s.rpc("(with-helm-buffer (buffer-substring-no-properties (line-beginning-position) (line-end-position)))")
+            self.assertEqual(sel_line, expected_up)
 
     def test_marked_candidates_across_pages(self):
         """Candidates marked on different pages are all opened by RET."""

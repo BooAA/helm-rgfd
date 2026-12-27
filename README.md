@@ -80,10 +80,11 @@ smart case) and to `fd` (a regexp on the base name, smart case).
 | `TAB` | action menu | action menu |
 | `C-o` | next source | next source |
 
-Marked candidates (`C-SPC`, `M-a`) are all opened, including candidates
-marked across different pages. `C-u M-x helm-rgfd` includes hidden and
-ignored files. `M-x helm-rgfd-in-directory` searches a directory you choose
-instead of the project root.
+Marked candidates (`C-SPC`) are all opened, including candidates marked
+across different pages; `M-a` marks all candidates on the current page.
+`C-u M-x helm-rgfd` includes hidden and ignored files.
+`M-x helm-rgfd-in-directory` searches a directory you choose instead of the
+project root.
 
 Each source header shows the true running total and state:
 

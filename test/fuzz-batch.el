@@ -227,9 +227,20 @@ STATUS is `ok' or `error', and RECORDS is a list of (REL LINE COL TEXT)."
                         (setq final-pat pat)
                         (helm-rgfd--set-pattern session pat)
                         (if (and (< step (1- steps)) (= 0 (cl-random 3 state)))
-                            ;; Mid-search interruption (simulates fast typing / C-g).
+                            ;; Mid-search paging + interruption (simulates paging/C-g while streaming).
                             (progn
-                              (accept-process-output nil 0.002)
+                              (accept-process-output nil 0.004)
+                              (dolist (tool '(rg fd))
+                                (when-let* ((s (helm-rgfd--search-of session tool)))
+                                  (helm-rgfd--poll-buffer s)
+                                  (when (> (helm-rgfd--search-count s) 0)
+                                    (let ((cnt (helm-rgfd--search-count s)))
+                                      (dolist (off (list 0 (/ cnt 2) (max 0 (- cnt page-size))))
+                                        (setf (helm-rgfd--search-page-offset s) off)
+                                        (let ((p (helm-rgfd--search-page s root page-size)))
+                                          (when (null p)
+                                            (error "Case %d mid-stream empty page tool=%S off=%d cnt=%d"
+                                                   case-i tool off cnt))))))))
                               (helm-rgfd--stop-searches session))
                           (helm-rgfd-fuzz--wait session)
                           (when-let* ((rg (helm-rgfd--search-of session 'rg)))

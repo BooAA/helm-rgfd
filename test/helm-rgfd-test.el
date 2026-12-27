@@ -917,5 +917,106 @@ Return all final parsed candidates."
             (should (= (helm-rgfd--search-count fd) 300)))
         (helm-rgfd--session-stop session)))))
 
+(ert-deftest helm-rgfd-test-goto-record-uncounted-trailing ()
+  "Uncounted trailing records (from :filter nil) never shift goto-record."
+  (dolist (spec '((rg . "\n") (fd . "\0")))
+    (let* ((tool (car spec))
+           (buf (helm-rgfd--make-buffer tool))
+           (counted 200)
+           (uncounted 300)
+           (search (helm-rgfd--search-create :tool tool :pattern "x"
+                                             :buffer buf :count 0)))
+      (unwind-protect
+          (progn
+            ;; Insert 200 records and count them via poll-buffer.
+            (with-current-buffer buf
+              (dotimes (i counted)
+                (insert (if (eq tool 'rg)
+                            (format "./f%03d.c\0%d:1:x%d\n" i (1+ i) i)
+                          (format "./f%03d_x.c\0" i)))))
+            (helm-rgfd--poll-buffer search)
+            (should (= (helm-rgfd--search-count search) counted))
+            ;; Append 300 uncounted records + partial bytes without polling.
+            (with-current-buffer buf
+              (goto-char (point-max))
+              (dotimes (j uncounted)
+                (let ((i (+ counted j)))
+                  (insert (if (eq tool 'rg)
+                              (format "./f%03d.c\0%d:1:x%d\n" i (1+ i) i)
+                            (format "./f%03d_x.c\0" i)))))
+              (insert "./partial_unterminated"))
+            ;; Jumping near end of counted range must land on counted records,
+            ;; never shifted into the 300 uncounted trailing records.
+            (dolist (idx '(150 195 199 0 180))
+              (let* ((cands (helm-rgfd--extract-records search idx 3 "/r/"))
+                     (first-real (cdr (car cands))))
+                (should (= (length cands) (min 3 (- counted idx))))
+                (if (eq tool 'rg)
+                    (should (equal first-real
+                                   (list (format "/r/f%03d.c" idx) (1+ idx) 1)))
+                  (should (equal first-real
+                                 (format "/r/f%03d_x.c" idx)))))))
+        (when (buffer-live-p buf) (kill-buffer buf))))))
+
+(ert-deftest helm-rgfd-test-start-sort-schedules-refresh ()
+  "Entering `sorting' state marks session dirty and schedules a refresh."
+  (helm-rgfd-test--with-tree root '(("b.txt" . "tok\n") ("a.txt" . "tok\n"))
+    (let* ((session (helm-rgfd-test--session root))
+           (buf (helm-rgfd--make-buffer 'rg))
+           (search (helm-rgfd--search-create :tool 'rg :pattern "tok"
+                                             :buffer buf :count 2)))
+      (unwind-protect
+          (progn
+            (with-current-buffer buf
+              (insert "./b.txt\01:1:tok\n./a.txt\01:1:tok\n")
+              (setf (helm-rgfd--search-counted-pos search) (point-max)
+                    (helm-rgfd--search-counted-end search) (point-max)))
+            (setf (helm-rgfd--session-searches session) (list (cons 'rg search))
+                  (helm-rgfd--session-dirty session) nil)
+            (helm-rgfd--start-sort session search)
+            (should (eq (helm-rgfd--search-status search) 'sorting))
+            (should (helm-rgfd--session-dirty session))
+            (should (timerp (helm-rgfd--session-timer session)))
+            (helm-rgfd-test--wait session)
+            (should (eq (helm-rgfd--search-status search) 'done))
+            (should (helm-rgfd--search-sorted search)))
+        (helm-rgfd--session-stop session)))))
+
+(ert-deftest helm-rgfd-test-sort-stderr-and-truncation ()
+  "Sort stderr never pollutes results; truncated sort keeps unsorted buffer."
+  (helm-rgfd-test--with-tree root '(("b.txt" . "tok\n") ("a.txt" . "tok\n"))
+    ;; Case 1: sort writes warning to stderr AND truncates stdout -> keep original unsorted.
+    (let* ((fake-trunc (helm-rgfd-test--script
+                        root "fake-sort-trunc"
+                        "echo 'sort: write failed' >&2; head -n 1 \"$4\""))
+           (helm-rgfd--sort-support fake-trunc)
+           (session (helm-rgfd-test--search root "tok")))
+      (unwind-protect
+          (let ((rg (helm-rgfd--search-of session 'rg)))
+            (should (eq (helm-rgfd--search-status rg) 'done))
+            (should-not (helm-rgfd--search-sorted rg))
+            (should (= (helm-rgfd--search-count rg) 2))
+            (should (= (length (helm-rgfd-test--all session 'rg)) 2))
+            (should (string-match-p "unsorted" (helm-rgfd--status-string rg))))
+        (helm-rgfd--session-stop session)))
+    ;; Case 2: sort writes noise to stderr but produces valid sorted stdout -> stderr discarded.
+    (let* ((real-sort (executable-find "sort"))
+           (fake-noisy (helm-rgfd-test--script
+                        root "fake-sort-noisy"
+                        (format "echo 'sort: noisy stderr' >&2; exec %s \"$@\""
+                                (shell-quote-argument real-sort))))
+           (helm-rgfd--sort-support fake-noisy)
+           (session (helm-rgfd-test--search root "tok")))
+      (unwind-protect
+          (let ((rg (helm-rgfd--search-of session 'rg))
+                (all (helm-rgfd-test--all session 'rg)))
+            (should (eq (helm-rgfd--search-status rg) 'done))
+            (should (helm-rgfd--search-sorted rg))
+            (should (= (length all) 2))
+            (should (equal (mapcar (lambda (c) (car (cdr c))) all)
+                           (list (expand-file-name "a.txt" root)
+                                 (expand-file-name "b.txt" root)))))
+        (helm-rgfd--session-stop session)))))
+
 (provide 'helm-rgfd-test)
 ;;; helm-rgfd-test.el ends here
