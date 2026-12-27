@@ -281,6 +281,7 @@ cheaper than several times in the middle.")
   (previous nil)       ; candidates shown until this search has some
   (displayed nil)      ; non-nil once some of its results were shown
   (narrowed nil)       ; non-nil if computed from a previous search
+  (pcre2-fallback nil) ; non-nil if retried with linear-time Rust pipeline
   (sorted nil)         ; non-nil once buffer is in deterministic order
   (page-offset 0)      ; 0-based index of first displayed candidate
   (page-cache-offset nil)
@@ -1879,25 +1880,44 @@ Once all bytes are scanned, ensures trailing separator and starts sort."
              (has-output (if file
                              (> (or (helm-rgfd--file-size file) 0) 0)
                            (> (helm-rgfd--search-count search) 0))))
-        (if (and (eq (process-status proc) 'exit)
-                 (or (memq code (helm-rgfd--tool-ok-codes tool))
-                     (and (eq (helm-rgfd--search-tool search) 'rg)
-                          (= code 2)
-                          has-output)))
-            (if file
-                (helm-rgfd--finish-file-scan session search)
-              ;; Buffer-backed fallback: ensure trailing record is terminated.
-              (when (and (buffer-live-p buf) (> (buffer-size buf) 0))
-                (with-current-buffer buf
-                  (unless (eq (char-before (point-max)) (aref sep 0))
-                    (goto-char (point-max))
-                    (insert sep)
-                    (setf (helm-rgfd--search-counted-pos search) (point-max)
-                          (helm-rgfd--search-counted-end search) (point-max))
-                    (cl-incf (helm-rgfd--search-count search))
-                    (when (null (helm-rgfd--search-first-time search))
-                      (setf (helm-rgfd--search-first-time search) (float-time))))))
-              (helm-rgfd--start-sort session search))
+        (cond
+         ;; If rg --pcre2 hit PCRE2's hardcoded 10M match limit on a huge
+         ;; minified line, retry once with the linear-time Rust rg pipeline so
+         ;; matches are never silently dropped or errored out.
+         ((and (eq (helm-rgfd--search-tool search) 'rg)
+               (eq (process-status proc) 'exit)
+               (= code 2)
+               (not (helm-rgfd--search-pcre2-fallback search))
+               (helm-rgfd--sh-program)
+               (string-match-p "match limit exceeded"
+                               (or (helm-rgfd--search-error search) "")))
+          (let ((pat (helm-rgfd--search-pattern search)))
+            (helm-rgfd--stop-search search 'stopped t)
+            (when (and (helm-rgfd--session-active session)
+                       (equal pat (helm-rgfd--session-pattern session)))
+              (let ((retry (helm-rgfd--start-search session 'rg pat nil t)))
+                (setf (alist-get 'rg (helm-rgfd--session-searches session))
+                      retry)))))
+         ((and (eq (process-status proc) 'exit)
+               (or (memq code (helm-rgfd--tool-ok-codes tool))
+                   (and (eq (helm-rgfd--search-tool search) 'rg)
+                        (= code 2)
+                        has-output)))
+          (if file
+              (helm-rgfd--finish-file-scan session search)
+            ;; Buffer-backed fallback: ensure trailing record is terminated.
+            (when (and (buffer-live-p buf) (> (buffer-size buf) 0))
+              (with-current-buffer buf
+                (unless (eq (char-before (point-max)) (aref sep 0))
+                  (goto-char (point-max))
+                  (insert sep)
+                  (setf (helm-rgfd--search-counted-pos search) (point-max)
+                        (helm-rgfd--search-counted-end search) (point-max))
+                  (cl-incf (helm-rgfd--search-count search))
+                  (when (null (helm-rgfd--search-first-time search))
+                    (setf (helm-rgfd--search-first-time search) (float-time))))))
+            (helm-rgfd--start-sort session search)))
+         (t
           (setf (helm-rgfd--search-status search) 'error
                 (helm-rgfd--search-end-time search) (float-time))
           (when (helm-rgfd--session-active session)
@@ -1906,7 +1926,7 @@ Once all bytes are scanned, ensures trailing separator and starts sort."
             (message "%s" (format "%s: %s" (helm-rgfd--search-tool search)
                                   (helm-rgfd--status-string search))))
           (setf (helm-rgfd--session-dirty session) t)
-          (helm-rgfd--schedule-refresh session))))))
+          (helm-rgfd--schedule-refresh session)))))))
 
 (defun helm-rgfd--fd-prefilter-term (term)
   "Return TERM if safe as an `fd --full-path' pre-filter, else \"\".
@@ -1921,10 +1941,72 @@ filter apply the anchor accurately."
       ""
     term))
 
-(defun helm-rgfd--build-command (session name program pattern out-file sh)
+(defun helm-rgfd--rg-pipeline-command (program pos neg style hidden out-file sh)
+  "Build a linear-time Rust `rg' shell pipeline for POS, NEG and STYLE.
+Used when `rg' lacks PCRE2 or when PCRE2 hits its match limit on
+multi-megabyte single lines.  PROGRAM is the rg binary, HIDDEN
+controls hidden/ignored files, OUT-FILE is the target file or
+nil, and SH is POSIX sh."
+  (let* ((sorted-pos (if (eq style 'ordered)
+                         pos
+                       (helm-rgfd--sort-terms-selective pos)))
+         (first-pat (cond
+                     ((and (eq style 'ordered) pos)
+                      (mapconcat #'helm-rgfd--term-case-wrap pos ".*?"))
+                     (sorted-pos
+                      (helm-rgfd--term-case-wrap (car sorted-pos)))
+                     (t "")))
+         (rest-pos (if (eq style 'ordered) nil (cdr sorted-pos)))
+         (filters (append (mapcar (lambda (p) (cons nil p)) rest-pos)
+                          (mapcar (lambda (n) (cons t n)) neg)))
+         (stage1 (append
+                  (list program "--no-heading" "--line-number" "--column"
+                        "--null" "--line-buffered" "--color=never")
+                  (and (null filters) helm-rgfd-max-columns
+                       (list (format "--max-columns=%d" helm-rgfd-max-columns)
+                             "--max-columns-preview"))
+                  (and hidden '("--hidden" "--no-ignore" "--glob=!.git"))
+                  helm-rgfd-rg-extra-args
+                  (list "-e" first-pat "--" ".")))
+         (total-filters (length filters))
+         (stages
+          (cons
+           (mapconcat #'shell-quote-argument stage1 " ")
+           (cl-loop for f in filters
+                    for idx from 1
+                    for neg-p = (car f)
+                    for term = (cdr f)
+                    for anchored = (string-prefix-p "^" term)
+                    for body = (if anchored (substring term 1) term)
+                    for fpat = (concat "(?-u:^[^\\x00]*\\x00[0-9]+:[0-9]+:"
+                                       (if anchored "" ".*")
+                                       ")"
+                                       (helm-rgfd--term-case-wrap body))
+                    for fargs = (append
+                                 (list program "-a" "--color=never")
+                                 (and neg-p '("-v"))
+                                 (and (= idx total-filters) helm-rgfd-max-columns
+                                      (list (format "--max-columns=%d"
+                                                    helm-rgfd-max-columns)
+                                            "--max-columns-preview"))
+                                 (list "-e" fpat))
+                    collect (mapconcat #'shell-quote-argument fargs " "))))
+         (pipe (mapconcat #'identity stages " | ")))
+    (if out-file
+        (list sh "-c"
+              (concat "out=$1; [ -f \"$out\" ] || exit 0; "
+                      pipe " > \"$out\"; "
+                      "rc=$?; [ \"$rc\" -le 1 ] && exit 0; exit \"$rc\"")
+              "_" out-file)
+      (list sh "-c"
+            (concat pipe "; rc=$?; [ \"$rc\" -le 1 ] && exit 0; exit \"$rc\"")))))
+
+(defun helm-rgfd--build-command (session name program pattern out-file sh
+                                         &optional pcre2-fallback)
   "Build the process command list for tool NAME in SESSION.
 PROGRAM is the tool binary, PATTERN the raw user input, OUT-FILE
-the output file (or nil for buffer mode), and SH the shell path."
+the output file (or nil for buffer mode), SH the shell path, and
+PCRE2-FALLBACK non-nil forces the linear-time Rust `rg' pipeline."
   (let* ((tool (helm-rgfd--tool name))
          (hidden (helm-rgfd--session-hidden session))
          (style (helm-rgfd--session-match-style session))
@@ -2018,11 +2100,13 @@ the output file (or nil for buffer mode), and SH the shell path."
                     args)
           (cons program args))))
      ;; Multi-term rg: Rust regex for ordered without negation (linear time
-     ;; even on multi-MB minified lines), else single-process PCRE2 lookaheads.
+     ;; even on multi-MB minified lines), PCRE2 lookaheads by default, or
+     ;; linear-time Rust pipeline fallback when PCRE2 is absent or hits its
+     ;; match limit.
      ((eq name 'rg)
-      (let ((args
-             (cond
-              ((and (eq style 'ordered) (null neg))
+      (cond
+       ((and (eq style 'ordered) (null neg))
+        (let ((args
                (append
                 '("--no-heading" "--line-number" "--column" "--null"
                   "--line-buffered" "--color=never")
@@ -2032,17 +2116,26 @@ the output file (or nil for buffer mode), and SH the shell path."
                 (and hidden '("--hidden" "--no-ignore" "--glob=!.git"))
                 helm-rgfd-rg-extra-args
                 (list "-e" (mapconcat #'helm-rgfd--term-case-wrap pos ".*?")
-                      "--" ".")))
-              ((helm-rgfd--rg-supports-pcre2-p program)
-               (helm-rgfd--rg-multi-args pos neg style hidden))
-              (t
-               (error "Multi-term content search requires rg with PCRE2 support")))))
-        (if out-file
-            (append (list sh "-c"
-                          "out=$1; shift; [ -f \"$out\" ] || exit 0; exec \"$@\" > \"$out\""
-                          "_" out-file program)
-                    args)
-          (cons program args))))
+                      "--" "."))))
+          (if out-file
+              (append (list sh "-c"
+                            "out=$1; shift; [ -f \"$out\" ] || exit 0; exec \"$@\" > \"$out\""
+                            "_" out-file program)
+                      args)
+            (cons program args))))
+       ((and (not pcre2-fallback) (helm-rgfd--rg-supports-pcre2-p program))
+        (let ((args (helm-rgfd--rg-multi-args pos neg style hidden)))
+          (if out-file
+              (append (list sh "-c"
+                            "out=$1; shift; [ -f \"$out\" ] || exit 0; exec \"$@\" > \"$out\""
+                            "_" out-file program)
+                      args)
+            (cons program args))))
+       (sh
+        (helm-rgfd--rg-pipeline-command
+         program pos neg style hidden out-file sh))
+       (t
+        (error "Multi-term content search requires rg with PCRE2 or POSIX sh"))))
      (t
       (let ((args (funcall (helm-rgfd--tool-args tool) pattern hidden program)))
         (if out-file
@@ -2052,10 +2145,12 @@ the output file (or nil for buffer mode), and SH the shell path."
                     args)
           (cons program args)))))))
 
-(defun helm-rgfd--start-search (session name pattern previous)
+(defun helm-rgfd--start-search (session name pattern previous
+                                        &optional pcre2-fallback)
   "Start the tool NAME searching PATTERN for SESSION; return the search.
 PREVIOUS is the search it replaces, whose visible page is shown
-until the new one has results."
+until the new one has results.  PCRE2-FALLBACK non-nil uses the
+linear-time Rust pipeline fallback for multi-term `rg'."
   (let* ((sh (helm-rgfd--sh-program))
          (parsed (helm-rgfd--parse-pattern pattern))
          (multi (helm-rgfd--multi-term-p parsed))
@@ -2068,6 +2163,7 @@ until the new one has results."
          (search (helm-rgfd--search-create
                   :tool name :pattern pattern
                   :match-style (helm-rgfd--session-match-style session)
+                  :pcre2-fallback pcre2-fallback
                   :buffer buf :file out-file
                   :index (and out-file (helm-rgfd--make-index))
                   :index-len (if out-file 1 0)
@@ -2087,7 +2183,7 @@ until the new one has results."
               (helm-rgfd--search-end-time search) (float-time))
       (condition-case err
           (let* ((cmd (helm-rgfd--build-command
-                       session name program pattern out-file sh))
+                       session name program pattern out-file sh pcre2-fallback))
                  (stderr (make-pipe-process
                           :name (format "helm-rgfd-%s-stderr" name)
                           :buffer nil :noquery t

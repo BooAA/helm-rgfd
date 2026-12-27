@@ -1228,5 +1228,37 @@ Return all final parsed candidates."
         (helm-rgfd--session-stop session)
         (delete-directory tmp t)))))
 
+(ert-deftest helm-rgfd-test-multi-term-pcre2-match-limit-fallback ()
+  "Multi-term rg retries with linear-time Rust pipeline on >10 MB single lines."
+  (helm-rgfd-test--with-tree root '(("small.txt" . "offsetTop else \n"))
+    (let ((huge (expand-file-name "huge.js.map" root))
+          (latin1 (expand-file-name "latin1.txt" root)))
+      (with-temp-buffer
+        (set-buffer-multibyte nil)
+        (insert (make-string 12000000 ?a) " offsetTop " (make-string 500000 ?b) " else \n")
+        (let ((coding-system-for-write 'binary))
+          (write-region (point-min) (point-max) huge nil 'silent)))
+      (with-temp-buffer
+        (set-buffer-multibyte nil)
+        (insert "caf\xe9 \xff offsetTop else \n")
+        (let ((coding-system-for-write 'binary))
+          (write-region (point-min) (point-max) latin1 nil 'silent))))
+    ;; Matching case: must find small.txt, latin1.txt, and huge.js.map.
+    (let ((s (helm-rgfd-test--search root "offsetTop else\\ ")))
+      (unwind-protect
+          (let ((rg (helm-rgfd--search-of s 'rg)))
+            (should (eq (helm-rgfd--search-status rg) 'done))
+            (should (helm-rgfd--search-pcre2-fallback rg))
+            (should (= (helm-rgfd--search-count rg) 3)))
+        (helm-rgfd--session-stop s)))
+    ;; Non-matching case: must finish with status `done' and 0 matches (not `error').
+    (let ((s (helm-rgfd-test--search root "IDATx offsetTop")))
+      (unwind-protect
+          (let ((rg (helm-rgfd--search-of s 'rg)))
+            (should (eq (helm-rgfd--search-status rg) 'done))
+            (should (helm-rgfd--search-pcre2-fallback rg))
+            (should (= (helm-rgfd--search-count rg) 0)))
+        (helm-rgfd--session-stop s)))))
+
 (provide 'helm-rgfd-test)
 ;;; helm-rgfd-test.el ends here
